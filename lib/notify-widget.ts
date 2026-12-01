@@ -202,6 +202,12 @@ export function notifyBlock(projectId: string, config: NotifyConfig, mode: Notif
   }
   // Закрытие предложения, которое показали сами: это отказ «Не сейчас», от него считаются пауза и лимит.
   function dismissClose(via){
+    // Пока открыт системный запрос браузера, ответ ещё не дан: щелчок мимо окна и Esc не закрывают его,
+    // а крестик закрывает без отказа — исход (и паузу при «не сейчас») запишет enable().
+    if(cur && cur.asking){
+      if(via === "overlay" || via === "esc") return;
+      closeWin(); return;
+    }
     if(cur && (cur.view === "offer" || cur.view === "home")){
       if(cur.auto) GW.dismiss();
       // ms — сколько окно было на экране у посетителя (по его часам, без задержек сети)
@@ -351,9 +357,11 @@ export function notifyBlock(projectId: string, config: NotifyConfig, mode: Notif
 
   // ——— действия ———
   // view и via — с какого экрана и как было открыто окно: по ним аналитика делит подписки между окном и иконкой
-  function resultEv(result){ ev("widget_notify_result", { result: result, view: cur ? cur.view : "", via: cur ? cur.via : "" }); }
-  function finishSubscribed(){
-    resultEv("granted");
+  // Источник берём в момент нажатия: к ответу браузера окно могут уже закрыть, и cur будет пуст.
+  function ctxNow(){ return { view: cur ? cur.view : "", via: cur ? cur.via : "" }; }
+  function resultEv(result, ctx){ ev("widget_notify_result", { result: result, view: ctx.view, via: ctx.via }); }
+  function finishSubscribed(ctx){
+    resultEv("granted", ctx);
     removeBell();
     if(cur){ cur.view = "done"; paint(); }
     setTimeout(function(){ if(cur && cur.view === "done") closeWin(); }, 2200);
@@ -361,18 +369,21 @@ export function notifyBlock(projectId: string, config: NotifyConfig, mode: Notif
   function enable(btn){
     ev("widget_notify_enable_clicked", {});
     btn.disabled = true;
+    var ctx = ctxNow(), mine = cur;
+    if(mine) mine.asking = true;
     var p;
     try { p = window.sendera.subscribe(); } catch(e){ p = Promise.resolve(); }
     Promise.resolve(p).catch(function(){}).then(status).then(function(st){
-      if(st === "subscribed") return finishSubscribed();
+      if(mine) mine.asking = false;
+      if(st === "subscribed") return finishSubscribed(ctx);
       if(st === "denied"){
         // запретил в системном окне — предложение больше не нужно, остаётся иконка с инструкцией
-        resultEv("denied");
+        resultEv("denied", ctx);
         closeWin(); showBell();
         return;
       }
       // закрыл системное окно, ничего не выбрав: для окна это тоже «не сейчас»
-      resultEv("dismissed");
+      resultEv("dismissed", ctx);
       GW.dismiss();
       closeWin();
     });
@@ -381,8 +392,9 @@ export function notifyBlock(projectId: string, config: NotifyConfig, mode: Notif
     ev("widget_notify_check_clicked", {});
     if(!PREVIEW && "Notification" in window && Notification.permission === "granted"){
       btn.disabled = true;
+      var ctx = ctxNow();
       Promise.resolve().then(function(){ return window.sendera.subscribe(); }).catch(function(){}).then(status).then(function(st){
-        if(st === "subscribed") finishSubscribed();
+        if(st === "subscribed") finishSubscribed(ctx);
         else { btn.disabled = false; if(cur && cur.status){ cur.status.textContent = CFG.stillOffText; cur.status.style.display = ""; } }
       });
       return;
