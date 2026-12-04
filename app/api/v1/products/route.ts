@@ -103,9 +103,11 @@ export async function POST(req: Request) {
   }
 
   const body = await req.json().catch(() => null);
+  // id записи журнала API с сырым телом этого вебхука — попадает в контекст отправок (_webhook_id)
+  const webhookId = crypto.randomUUID();
   const variants = parse(body);
   const respond = async (status: number, responseBody: Obj) => {
-    await logApiCall(admin, projectId, "products", status, body as Obj, responseBody);
+    await logApiCall(admin, projectId, "products", status, body as Obj, responseBody, webhookId);
     return NextResponse.json(responseBody, { status });
   };
   if (!variants.length) return respond(400, { error: "no products with variants in body" });
@@ -172,6 +174,6 @@ export async function POST(req: Request) {
 
   // события по изменениям; сбой постановки в очередь не должен ронять приём товаров
   const raw = new Map([...byId.values()].map((v) => [v.external_id, v.raw]));
-  const fired = await fireProductChanges(admin, projectId, before, after, raw).catch(() => ({ queued: 0 }));
+  const fired = await fireProductChanges(admin, projectId, before, after, raw, webhookId).catch(() => ({ queued: 0 }));
   return respond(200, { ok: true, variants: byId.size, created, updated, queued: fired.queued });
 }

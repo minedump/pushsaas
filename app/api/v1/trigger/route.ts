@@ -5,7 +5,8 @@ import { enrichIdentityFields, upsertContact } from "@/lib/identity";
 import { normalizePhone } from "@/lib/phone";
 import { resolvePath } from "@/lib/jsonpath";
 import { normalizeTriggerConfig, hasChangeOps, type TriggerConfig, type TriggerCondition } from "@/lib/triggerDefs";
-import { evaluateConditions, extractIds, loadSnapshot, saveSnapshot, enqueueTriggerJob } from "@/lib/triggerEngine";
+import { evaluateConditions, extractIds, loadSnapshot, saveSnapshot, enqueueTriggerJob, usesContactBase, loadContactForConditions } from "@/lib/triggerEngine";
+import { logApiCall } from "@/lib/apiLog";
 import { CUSTOM_AUTOMATION_COLUMNS, sendViaTemplate, sendBroadcast, sendCascadeBroadcast, type CustomAutomation } from "@/lib/triggerSend";
 
 // Universal trigger — one endpoint for API calls AND platform webhooks.
@@ -23,7 +24,20 @@ import { CUSTOM_AUTOMATION_COLUMNS, sendViaTemplate, sendBroadcast, sendCascadeB
 //   phone_path=<path>         recipient override (else config.phone_path); empty = broadcast
 //   segment=<tag>             broadcast segment; also segment_path (config) / body.segmentTags
 //   dedupe=<path>[,<path>]     idempotency override (else built from config)
+// Каждый вызов хранится сырым в журнале API (endpoint trigger): тело запроса, ключ автоматизации
+// и наш ответ. id записи — в контексте отправки (_webhook_id).
 export async function POST(req: Request) {
+  const webhookId = crypto.randomUUID();
+  const seen: { projectId?: string; body?: Record<string, unknown>; key?: string } = {};
+  const res = await handle(req, webhookId, seen);
+  if (seen.projectId) {
+    const out = (await res.clone().json().catch(() => ({}))) as Record<string, unknown>;
+    await logApiCall(createAdminClient(), seen.projectId, "trigger", res.status, seen.body ?? {}, { ...out, automation: seen.key }, webhookId);
+  }
+  return res;
+}
+
+async function handle(req: Request, webhookId: string, seen: { projectId?: string; body?: Record<string, unknown>; key?: string }) {
   const apiKey = await authenticateApiKey(req);
   if (!apiKey) return NextResponse.json({ error: "invalid api key" }, { status: 401 });
   if (!hasScope(apiKey, "automations")) return NextResponse.json({ error: "api key missing scope: automations" }, { status: 403 });
@@ -34,6 +48,9 @@ export async function POST(req: Request) {
   const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
 
   const automationKey = q.get("automation") || (body.key as string) || "";
+  seen.projectId = projectId;
+  seen.body = body;
+  seen.key = automationKey;
   if (!automationKey) return NextResponse.json({ error: "automation key required" }, { status: 400 });
 
   const admin = createAdminClient();
@@ -71,12 +88,23 @@ export async function POST(req: Request) {
   const tracksChanges = hasChangeOps(conditions) || hasChangeOps(t.cancelConditions);
   const scope = `custom:${automationKey}`;
   const prev = tracksChanges && entityId ? await loadSnapshot(admin, projectId, scope, entityId) : null;
-  const evaluated = evaluateConditions(conditions, body, prev, !prev);
+  let contactForBase: Record<string, unknown> | null = null;
+  if (usesContactBase([...conditions, ...t.cancelConditions])) {
+    const ph = t.phonePath ? normalizePhone(String(resolvePath(body, t.phonePath) ?? "")) : null;
+    const em = t.emailPath ? String(resolvePath(body, t.emailPath) ?? "").trim().toLowerCase() : "";
+    const ext = t.externalIdPath ? String(resolvePath(body, t.externalIdPath) ?? "") : "";
+    let found: string | null = null;
+    if (ph) found = (await admin.from("identities").select("id").eq("project_id", projectId).eq("phone", ph).maybeSingle()).data?.id ?? null;
+    if (!found && em) found = (await admin.from("identities").select("id").eq("project_id", projectId).eq("email", em).maybeSingle()).data?.id ?? null;
+    if (!found && ext) found = (await admin.from("identities").select("id").eq("project_id", projectId).eq("insales_client_id", ext).maybeSingle()).data?.id ?? null;
+    if (found) contactForBase = await loadContactForConditions(admin, found);
+  }
+  const evaluated = evaluateConditions(conditions, body, prev, !prev, contactForBase);
   // прошлое обновляем и когда условия не выполнены — иначе следующее сравнение шло бы со старым телом
   if (tracksChanges && entityId) await saveSnapshot(admin, projectId, scope, entityId, body);
 
   // Отмена отложенных: по той же записи пришёл вызов, где выполнены условия отмены
-  if (entityId && t.cancelConditions.length && evaluateConditions(t.cancelConditions, body, prev, !prev).ok) {
+  if (entityId && t.cancelConditions.length && evaluateConditions(t.cancelConditions, body, prev, !prev, contactForBase).ok) {
     await admin
       .from("automation_jobs")
       .update({ status: "canceled", updated_at: new Date().toISOString() })
@@ -89,7 +117,7 @@ export async function POST(req: Request) {
   // Товары из тела (один id или массив) — в письмо ({{ product }} / {{ products }} из каталога)
   // и для получателей «по списку товаров».
   const productIds = t.productPath ? extractIds(body, t.productPath) : [];
-  const payload: Record<string, unknown> = { ...body, ...(evaluated.changes.length ? { changes: evaluated.changes } : {}) };
+  const payload: Record<string, unknown> = { ...body, ...(evaluated.changes.length ? { changes: evaluated.changes } : {}), _webhook_id: webhookId };
   if (productIds.length) {
     payload.product_ids = productIds;
     payload.product_id = productIds[0];

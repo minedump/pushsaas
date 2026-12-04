@@ -13,10 +13,13 @@ import { createAdminClient } from "@/lib/supabase/admin";
 export async function logApiCall(
   admin: ReturnType<typeof createAdminClient>,
   projectId: string,
-  endpoint: "attribute" | "contacts" | "products" | "subscribers" | "templates" | "campaigns" | "automations",
+  endpoint: "attribute" | "contacts" | "products" | "subscribers" | "templates" | "campaigns" | "automations" | "trigger",
   status: number,
   requestBody: unknown,
-  responseBody: unknown
+  responseBody: unknown,
+  // id записи заранее: вебхук кладёт его в контекст триггеров (_webhook_id), чтобы из отправленного
+  // сообщения открыть сырой вебхук, который его вызвал
+  id?: string
 ) {
   const ok = status >= 200 && status < 300;
   const error =
@@ -25,7 +28,7 @@ export async function logApiCall(
       : null;
   await admin
     .from("api_call_log")
-    .insert({ project_id: projectId, endpoint, ok, status_code: status, error, request_body: requestBody ?? {}, response_body: responseBody ?? {} })
+    .insert({ ...(id ? { webhook_id: id } : {}), project_id: projectId, endpoint, ok, status_code: status, error, request_body: requestBody ?? {}, response_body: responseBody ?? {} })
     .then(
       () => {},
       () => {}

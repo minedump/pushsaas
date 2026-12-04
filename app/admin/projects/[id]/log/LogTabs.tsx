@@ -81,6 +81,8 @@ const ENDPOINT_LABEL: Record<string, string> = {
   templates: "/api/v1/templates",
   campaigns: "/api/v1/campaigns",
   automations: "/api/v1/automations",
+  products: "/api/v1/products",
+  trigger: "/api/v1/trigger",
 };
 const loginStatusTone = (s: string) => (s === "verified" ? "good" : s === "locked" || s === "undelivered" ? "bad" : "warn");
 const errorStatusTone = (s: string) => (s === "failed" ? "bad" : "warn");

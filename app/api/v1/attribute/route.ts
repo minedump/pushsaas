@@ -79,6 +79,8 @@ export async function POST(req: Request) {
   if (!project) return NextResponse.json({ error: "invalid key" }, { status: 401 });
 
   const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+  // id записи журнала API с сырым телом этого вебхука — попадает в контекст отправок (_webhook_id)
+  const webhookId = crypto.randomUUID();
 
   // Attribution match — best effort, no longer gates whether the order gets
   // recorded at all (see header comment): a matched click sets campaignId,
@@ -206,7 +208,7 @@ export async function POST(req: Request) {
   // нас, писать не к чему (как и раньше в таком случае).
   if (!campaignId && !identityId) {
     const responseBody = { ok: true, skipped: "no attribution and no contact" };
-    await logApiCall(admin, projectId, "attribute", 200, body, responseBody);
+    await logApiCall(admin, projectId, "attribute", 200, body, responseBody, webhookId);
     return NextResponse.json(responseBody);
   }
 
@@ -305,7 +307,7 @@ export async function POST(req: Request) {
   // Триггеры с источником «Вебхук заказов» (lib/triggerEngine.ts): тело заказа — контекст, условия
   // сравнивают его с заказом из прошлого вебхука. Получатель «контакт из вебхука» — покупатель.
   if (orderNumber) {
-    const ctx = { ...body, order_number: orderNumber, revenue, is_paid: isPaid, is_cancelled: isCancelled };
+    const ctx = { ...body, order_number: orderNumber, revenue, is_paid: isPaid, is_cancelled: isCancelled, _webhook_id: webhookId };
     await runSourceTriggers(admin, projectId, "orders", [{ entityId: orderNumber, ctx, prev: prevBody, isNew: !existing, identityId }]).catch(() => {});
   }
 
@@ -320,6 +322,6 @@ export async function POST(req: Request) {
     items: lines ? lines.length : undefined,
     ...(mapped.notes.length ? { notes: mapped.notes } : {}),
   };
-  await logApiCall(admin, projectId, "attribute", 200, body, responseBody);
+  await logApiCall(admin, projectId, "attribute", 200, body, responseBody, webhookId);
   return NextResponse.json(responseBody);
 }

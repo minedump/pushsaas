@@ -46,6 +46,8 @@ type RecipientRow = {
   created_at: string;
   campaigns: { title: string; internal_title?: string | null } | null;
   raw_context: Record<string, unknown> | null;
+  // сырые вебхуки, вызвавшие триггерное сообщение (журнал API)
+  webhooks?: { id: string; endpoint: string; created_at: string; request_body: unknown }[];
   rendered_content: Record<string, unknown> | null;
 };
 type SiteEventRow = { id: string; label: string; detail: string; created_at: string };
@@ -573,7 +575,7 @@ export default function SubscriberProfile({
       )}
       {orderModal && <OrderDetailsModal order={orderModal} tz={tz} catalogNames={catalogNames} onClose={() => setOrderModal(null)} />}
       {contextRow?.raw_context && (
-        <RawContextModal label={contextRow.campaigns?.internal_title || contextRow.campaigns?.title || "Контекст отправки"} snapshot={contextRow.raw_context} onClose={() => setContextRow(null)} />
+        <RawContextModal label={contextRow.campaigns?.internal_title || contextRow.campaigns?.title || "Контекст отправки"} snapshot={contextRow.raw_context} webhooks={contextRow.webhooks} tz={tz} onClose={() => setContextRow(null)} />
       )}
     </main>
   );
@@ -603,7 +605,26 @@ function recipientPreviewContent(row: RecipientRow): PreviewContent {
 // ContextDocs.tsx (template.*/context.*/automation.*), для проверяемости
 // «что реально участвовало в отправке» отдельно от того, что в итоге
 // отрендерилось (см. MessagePreviewModal выше — то другая кнопка).
-function RawContextModal({ label, snapshot, onClose }: { label: string; snapshot: Record<string, unknown>; onClose: () => void }) {
+const WEBHOOK_LABEL: Record<string, string> = {
+  attribute: "вебхук заказов",
+  contacts: "вебхук клиентов",
+  products: "вебхук товаров",
+  trigger: "свой вебхук",
+};
+
+function RawContextModal({
+  label,
+  snapshot,
+  webhooks,
+  tz,
+  onClose,
+}: {
+  label: string;
+  snapshot: Record<string, unknown>;
+  webhooks?: { id: string; endpoint: string; created_at: string; request_body: unknown }[];
+  tz: string;
+  onClose: () => void;
+}) {
   const sections: { key: string; title: string }[] = [
     { key: "template", title: "Шаблон (template.*)" },
     { key: "context", title: "Рассылка/автоматизация (context.*)" },
@@ -634,6 +655,16 @@ function RawContextModal({ label, snapshot, onClose }: { label: string; snapshot
             </div>
           );
         })}
+        {(webhooks || []).map((w) => (
+          <div key={w.id}>
+            <div className="text-[12px] font-medium text-ink-muted mb-1.5">
+              Сырой вебхук: {WEBHOOK_LABEL[w.endpoint] || w.endpoint}, {fmt(w.created_at, tz)}
+            </div>
+            <pre className="text-[12px] font-mono bg-surface-2 rounded-lg p-3 overflow-x-auto pretty-scroll m-0 whitespace-pre-wrap break-words">
+              {JSON.stringify(w.request_body, null, 2)}
+            </pre>
+          </div>
+        ))}
       </div>
     </Modal>
   );

@@ -8,8 +8,15 @@
 //   products — товары: вебхук товаров (/api/v1/products), загрузка фида по расписанию.
 // Тело вебхука — контекст: в условиях, путях получателя и товаров, в шаблоне письма ({{ путь }}).
 //
-// Условия (все по И) сравнивают поле тела (путь) с значением или с тем, что было в этом поле в
-// прошлый раз по той же записи (заказ, клиент, товар, запись своего вебхука по «пути к ID записи»).
+// Условия (все по И) сравнивают поле тела (путь) со значением или с тем, что сейчас хранится в системе
+// (условия-изменения, ↻). «Хранится в системе» — по умолчанию та же запись у нас до этого вебхука:
+//   · заказ — сохранённый заказ (тело последнего вебхука, статусы);
+//   · товар — каталог (его обновляют фид, заказы и вебхук товаров);
+//   · клиент — карточка контакта (имя, телефон, email, бонусы, доп. поля, согласие на email; поля,
+//     которых в карточке нет, — из прошлого вебхука клиента);
+//   · свой вебхук — тело прошлого вызова по той же записи («путь к ID записи»).
+// Вместо этого можно сравнить с полем контакта (base: "contact.<поле>"), например бонусы из вебхука
+// программы лояльности с бонусами в карточке.
 // Изменение — условие отправить: «статус стал Отправлен», «цена снизилась», «остаток опустился до 3».
 
 export type TriggerSource = "custom" | "orders" | "clients" | "products";
@@ -22,7 +29,9 @@ export type ConditionOp =
   | "changed" | "increased" | "decreased" | "became" | "stopped_being" | "crossed_below" | "crossed_above"
   | "appeared" | "disappeared" | "added" | "is_new" | "not_new";
 
-export type TriggerCondition = { path: string; op: ConditionOp; value?: string };
+// base — с чем сравнивать для условий-изменений: пусто — то же поле записи в системе,
+// "contact.<поле>" — поле контакта (contact.bonus_points, contact.email, contact.first_name…)
+export type TriggerCondition = { path: string; op: ConditionOp; value?: string; base?: string };
 
 export type TriggerConfig = {
   key?: string;
@@ -149,6 +158,17 @@ export const SOURCE_FIELDS: Record<TriggerSource, { value: string; label: string
 };
 
 export const DEFAULT_LOW_STOCK_THRESHOLD = 3;
+
+// Поля контакта для сравнения (base): системные и доп. поля (их ключи — как в карточке).
+export const CONTACT_BASE_OPTIONS: { value: string; label: string }[] = [
+  { value: "", label: "то же поле в системе" },
+  { value: "contact.bonus_points", label: "контакт: бонусы" },
+  { value: "contact.email", label: "контакт: email" },
+  { value: "contact.phone", label: "контакт: телефон" },
+  { value: "contact.first_name", label: "контакт: имя" },
+  { value: "contact.last_name", label: "контакт: фамилия" },
+  { value: "contact.tags", label: "контакт: теги" },
+];
 
 // Конфиг автоматизации в единую модель конструктора. Понимает и прежние настройки: свой вебхук
 // с status_checks / list_fanout / track_*, и события магазина из первой версии (system_trigger).

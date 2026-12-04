@@ -23,8 +23,8 @@ import {
   TRIGGER_SOURCES,
   CONDITION_OPS,
   SOURCE_FIELDS,
+  CONTACT_BASE_OPTIONS,
   opDef,
-  hasChangeOps,
   normalizeTriggerConfig,
   type TriggerConfig,
   type TriggerCondition,
@@ -758,7 +758,12 @@ export default function AutomationsManager({
     const cleanConds = (list: TriggerCondition[]) =>
       list
         .filter((c) => opDef(c.op)?.noPath || c.path.trim())
-        .map((c) => ({ path: opDef(c.op)?.noPath ? "" : c.path.trim(), op: c.op, ...(opDef(c.op)?.needsValue ? { value: String(c.value ?? "").trim() } : {}) }));
+        .map((c) => ({
+          path: opDef(c.op)?.noPath ? "" : c.path.trim(),
+          op: c.op,
+          ...(opDef(c.op)?.needsValue ? { value: String(c.value ?? "").trim() } : {}),
+          ...(opDef(c.op)?.change && !opDef(c.op)?.noPath && c.base?.trim() ? { base: c.base.trim() } : {}),
+        }));
     const custom = v.source === "custom";
     const recipient: TriggerRecipient = v.source === "products" && v.recipient === "contact" ? "product_lists" : v.recipient;
     const config: TriggerConfig = {
@@ -915,8 +920,10 @@ export default function AutomationsManager({
             next[i] = { ...next[i], ...p };
             onChange(next);
           };
+          const showBase = !!def?.change && !def?.noPath;
           return (
-            <div key={i} className="flex gap-2 items-start">
+            <div key={i} className="flex flex-col gap-1.5">
+            <div className="flex gap-2 items-start">
               {def?.noPath ? (
                 <div className="flex-1 text-[13px] text-ink-muted pt-2.5">вся запись</div>
               ) : fieldOptions.length ? (
@@ -947,6 +954,21 @@ export default function AutomationsManager({
                 <IconX size={15} stroke={2} />
               </Button>
             </div>
+            {showBase && (
+              <div className="flex gap-2 items-center pl-1">
+                <span className="text-[12px] text-ink-faint shrink-0">↻ сравнить с:</span>
+                <SearchSelect
+                  allowCustom
+                  value={c.base || ""}
+                  onChange={(val) => patch({ base: val })}
+                  options={CONTACT_BASE_OPTIONS}
+                  placeholder="то же поле в системе"
+                  emptyText="Впишите поле контакта: contact.<ключ доп. поля>"
+                  className="w-72"
+                />
+              </div>
+            )}
+            </div>
           );
         })}
         <Button type="button" variant="secondary" size="sm" className="w-fit" onClick={() => onChange([...list, { path: "", op: "eq", value: "" }])}>
@@ -956,7 +978,10 @@ export default function AutomationsManager({
       </div>
     );
     const sourceDef = TRIGGER_SOURCES.find((x) => x.value === v.source);
-    const changeWithoutEntity = v.source === "custom" && !v.entityPath.trim() && hasChangeOps([...v.conditions, ...v.cancelConditions]);
+    const changeWithoutEntity =
+      v.source === "custom" &&
+      !v.entityPath.trim() &&
+      [...v.conditions, ...v.cancelConditions].some((c) => opDef(c.op)?.change && !c.base?.startsWith("contact."));
     const recipientOptions: { value: TriggerRecipient; label: string }[] = [
       ...(v.source !== "products"
         ? [{ value: "contact" as const, label: v.source === "orders" ? "Покупатель заказа" : v.source === "clients" ? "Этот клиент" : "Контакт из тела (телефон / email / внешний ID)" }]
@@ -998,7 +1023,16 @@ export default function AutomationsManager({
           </>
         )}
 
-        <Label>Условия отправки (все по И; ↻ — сравнение с тем, что пришло по этой записи в прошлый раз)</Label>
+        <Label>Условия отправки (все по И; ↻ — сравнение с тем, что сейчас хранится в системе)</Label>
+        <p className="text-[12.5px] text-ink-faint mt-0 mb-2">
+          {v.source === "orders"
+            ? "↻ сравнивает с заказом, сохранённым у нас до этого вебхука."
+            : v.source === "clients"
+              ? "↻ сравнивает с карточкой контакта до этого вебхука (имя, телефон, email, бонусы, доп. поля, согласие на email); остальные поля — с прошлым вебхуком клиента."
+              : v.source === "products"
+                ? "↻ сравнивает с каталогом до обновления (его пополняют фид, заказы и вебхук товаров)."
+                : "↻ сравнивает с прошлым вызовом по той же записи или с полем контакта."}
+        </p>
         {conditionsEditor(v.conditions, (next) => setV({ ...v, conditions: next }), "Добавить условие")}
         {!v.conditions.length && <p className="text-[12.5px] text-ink-faint mt-1.5 mb-0">Без условий — каждый вебхук (повтор той же записи не отправляется второй раз).</p>}
         {changeWithoutEntity && <p className="text-[12.5px] text-bad mt-1.5 mb-0">Для условий ↻ укажите путь к ID записи — без него не с чем сравнивать.</p>}

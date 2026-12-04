@@ -38,9 +38,28 @@ export type TriggerRecord = {
   isNew: boolean;
   // контакт, к которому вебхук уже привязан (заказ, клиент)
   identityId?: string | null;
+  // контакт до этого вебхука (для условий с base "contact.…"); нет — загрузится текущий
+  contact?: Obj | null;
 };
 
-export type EvalResult = { ok: boolean; matched: string[]; changes: { path: string; from: unknown; to: unknown }[] };
+export type EvalResult = { ok: boolean; matched: string[]; changes: { path: string; from: unknown; to: unknown; base?: string }[] };
+
+export const usesContactBase = (conds: TriggerCondition[]) => conds.some((c) => c.base?.startsWith("contact."));
+
+// Контакт в виде, удобном для путей base: системные поля и доп. поля (attributes) на верхнем уровне.
+export async function loadContactForConditions(admin: Admin, identityId: string): Promise<Obj | null> {
+  const { data } = await admin
+    .from("identities")
+    .select("id, phone, email, name, first_name, last_name, middle_name, insales_client_id, tags, attributes, email_marketing_active_at, sms_marketing_active_at")
+    .eq("id", identityId)
+    .maybeSingle();
+  return data ? contactView(data as Obj) : null;
+}
+
+export function contactView(row: Obj): Obj {
+  const attrs = (row.attributes || {}) as Obj;
+  return { ...attrs, ...row, attributes: attrs };
+}
 
 // ---------- сравнение ----------
 
@@ -98,17 +117,23 @@ function check(c: TriggerCondition, now: unknown, prev: unknown, isNew: boolean)
 
 const show = (v: unknown) => toList(v).join(",");
 
-export function evaluateConditions(conditions: TriggerCondition[], ctx: unknown, prev: unknown, isNew: boolean): EvalResult {
+export function evaluateConditions(conditions: TriggerCondition[], ctx: unknown, prev: unknown, isNew: boolean, contact?: Obj | null): EvalResult {
   const matched: string[] = [];
   const changes: EvalResult["changes"] = [];
   for (const c of conditions) {
     const def = opDef(c.op);
     const now = c.path ? resolvePath(ctx, c.path) : undefined;
-    const before = c.path && prev ? resolvePath(prev, c.path) : undefined;
+    const before = c.base?.startsWith("contact.")
+      ? contact
+        ? resolvePath(contact, c.base.slice("contact.".length))
+        : undefined
+      : c.path && prev
+        ? resolvePath(prev, c.path)
+        : undefined;
     if (!check(c, now, before, isNew)) return { ok: false, matched, changes };
     if (c.path) {
       matched.push(`${c.path}=${show(now)}`);
-      if (def?.change) changes.push({ path: c.path, from: before ?? null, to: now ?? null });
+      if (def?.change) changes.push({ path: c.path, from: before ?? null, to: now ?? null, ...(c.base ? { base: c.base } : {}) });
     }
   }
   return { ok: true, matched, changes };
@@ -178,8 +203,15 @@ export async function enqueueTriggerJob(
     .limit(1)
     .maybeSingle();
   if (pending) {
-    const p = (pending.payload || {}) as Obj & { product_ids?: string[]; changes?: unknown[]; _dedupe_keys?: string[] };
+    const p = (pending.payload || {}) as Obj & { product_ids?: string[]; changes?: unknown[]; _dedupe_keys?: string[]; _webhook_id?: string; _webhook_ids?: string[] };
     const ids = [...new Set([...(p.product_ids || []), ...productIds])];
+    // все вебхуки, из-за которых уйдёт это письмо (первый — _webhook_id)
+    const webhookIds = [
+      ...new Set([
+        ...(p._webhook_ids || (p._webhook_id ? [p._webhook_id] : [])),
+        ...((payload._webhook_ids as string[] | undefined) || (payload._webhook_id ? [String(payload._webhook_id)] : [])),
+      ]),
+    ];
     await admin
       .from("automation_jobs")
       .update({
@@ -188,6 +220,7 @@ export async function enqueueTriggerJob(
           ...(ids.length ? { product_ids: ids, product_id: ids[0] } : {}),
           changes: [...(p.changes || []), ...((payload.changes as unknown[]) || [])],
           _dedupe_keys: [...(p._dedupe_keys || []), ...fresh],
+          ...(webhookIds.length ? { _webhook_ids: webhookIds } : {}),
         },
         updated_at: new Date().toISOString(),
       })
@@ -253,10 +286,13 @@ export async function runSourceTriggers(admin: Admin, projectId: string, source:
 
     for (const rec of records) {
       const entity = `${source}:${rec.entityId}`;
-      if (t.cancelConditions.length && evaluateConditions(t.cancelConditions, rec.ctx, rec.prev, rec.isNew).ok) {
+      if (rec.contact === undefined && rec.identityId && usesContactBase([...t.conditions, ...t.cancelConditions])) {
+        rec.contact = await loadContactForConditions(admin, rec.identityId);
+      }
+      if (t.cancelConditions.length && evaluateConditions(t.cancelConditions, rec.ctx, rec.prev, rec.isNew, rec.contact).ok) {
         await cancelTriggerJobs(admin, a.id, entity);
       }
-      const r = evaluateConditions(t.conditions, rec.ctx, rec.prev, rec.isNew);
+      const r = evaluateConditions(t.conditions, rec.ctx, rec.prev, rec.isNew, rec.contact);
       if (!r.ok) continue;
       const dedupe = [rec.entityId, ...r.matched].join("|");
       const productIds = t.productPath ? extractIds(rec.ctx, t.productPath) : source === "products" ? [rec.entityId] : [];
@@ -283,6 +319,9 @@ export async function runSourceTriggers(admin: Admin, projectId: string, source:
           });
         } else {
           h.keys.push(dedupe);
+          const wid = rec.ctx._webhook_id as string | undefined;
+          const list = (h.payload._webhook_ids as string[] | undefined) || (h.payload._webhook_id ? [String(h.payload._webhook_id)] : []);
+          if (wid && !list.includes(wid)) h.payload._webhook_ids = [...list, wid];
           for (const id of ids) if (!h.productIds.includes(id)) h.productIds.push(id);
           h.changes.push(...changes);
         }
@@ -407,8 +446,11 @@ export async function fireProductChanges(
   projectId: string,
   before: Map<string, ProductState>,
   after: ProductState[],
-  raw?: Map<string, Obj>
+  raw?: Map<string, Obj>,
+  // id вебхука товаров в журнале API; нет — изменение из загрузки фида
+  webhookId?: string
 ): Promise<{ queued: number }> {
+  const origin: Obj = webhookId ? { _webhook_id: webhookId } : { _source: "feed" };
   const touched = after.filter((r) => {
     const b = before.get(r.external_id);
     return !b || differs(b, r);
@@ -420,7 +462,7 @@ export async function fireProductChanges(
     const b = before.get(r.external_id);
     return {
       entityId: r.external_id,
-      ctx: { ...variantCtx(r), ...(raw?.get(r.external_id) ? { raw: raw.get(r.external_id) } : {}) },
+      ctx: { ...variantCtx(r), ...(raw?.get(r.external_id) ? { raw: raw.get(r.external_id) } : {}), ...origin },
       prev: b ? variantCtx(b) : null,
       isNew: !b,
     };
@@ -437,7 +479,7 @@ export async function fireProductChanges(
     }
     for (const [g, rows] of byGroup) {
       const prevRows = rows.filter((r) => before.has(r.external_id) || !touched.some((t) => t.external_id === r.external_id)).map((r) => before.get(r.external_id) || r);
-      records.push({ entityId: g, ctx: groupCtx(g, rows), prev: prevRows.length ? groupCtx(g, prevRows) : null, isNew: !prevRows.length });
+      records.push({ entityId: g, ctx: { ...groupCtx(g, rows), ...origin }, prev: prevRows.length ? groupCtx(g, prevRows) : null, isNew: !prevRows.length });
     }
   }
   const res = await runSourceTriggers(admin, projectId, "products", records);

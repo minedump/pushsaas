@@ -7,7 +7,7 @@ import { normalizePhone } from "@/lib/phone";
 import { logApiCall } from "@/lib/apiLog";
 import { auditAs } from "@/lib/auditContext";
 import { logWebhookReject } from "@/lib/webhookReject";
-import { runSourceTriggers, loadSnapshot, saveSnapshot } from "@/lib/triggerEngine";
+import { runSourceTriggers, loadSnapshot, saveSnapshot, contactView } from "@/lib/triggerEngine";
 
 // POST /api/v1/client — вебхук магазина «клиент зарегистрировался / изменил данные»
 // (InSales: clients/create и clients/update). Тот же токен, что у вебхука заказов
@@ -68,9 +68,11 @@ export async function POST(req: Request) {
 
   const body = (await req.json().catch(() => ({}))) as Obj;
   const client = ((body.client && typeof body.client === "object" ? body.client : body) as Obj) || {};
+  // id записи журнала API с сырым телом этого вебхука — попадает в контекст отправок (_webhook_id)
+  const webhookId = crypto.randomUUID();
 
   const respond = async (status: number, responseBody: Obj) => {
-    await logApiCall(admin, projectId, "contacts", status, body, responseBody);
+    await logApiCall(admin, projectId, "contacts", status, body, responseBody, webhookId);
     return NextResponse.json(responseBody, { status });
   };
 
@@ -140,22 +142,34 @@ export async function POST(req: Request) {
   let created = false;
   let identityId: string;
   const notes: string[] = [];
-  // Клиент из прошлого вебхука — «прошлое» для условий триггеров. Его ещё нет (клиент пришёл
-  // раньше, чем появились снимки, или контакт заведён заказом) — собираем из контакта.
+  // «Прошлое» для условий триггеров — актуальные данные системы ДО этого вебхука: карточка контакта
+  // (имя, телефон, email, бонусы, регистрация, согласие на email, доп. поля по соответствию из
+  // Настроек). Полей, которых в карточке нет, берём из прошлого вебхука этого клиента.
   const snapshotId = insalesId || (identity ? `identity:${identity.id}` : "");
-  let prevClient: Obj | null = snapshotId ? await loadSnapshot(admin, projectId, "client", snapshotId).catch(() => null) : null;
-  if (!prevClient && identity) {
+  const snap: Obj | null = snapshotId ? await loadSnapshot(admin, projectId, "client", snapshotId).catch(() => null) : null;
+  let prevClient: Obj | null = snap;
+  const contactBefore: Obj | null = identity ? contactView(identity as unknown as Obj) : null;
+  if (identity) {
     const at = (identity.attributes || {}) as Obj;
-    prevClient = {
-      ...at,
-      id: identity.insales_client_id,
+    const fromContact: Obj = {
+      id: identity.insales_client_id ?? snap?.id ?? null,
       name: identity.first_name,
       surname: identity.last_name,
       middlename: identity.middle_name,
       email: identity.email,
       phone: identity.phone,
-      ...(at.shop_registered != null ? { registered: at.shop_registered === "1" } : {}),
+      subscribe: !!identity.email_marketing_active_at,
     };
+    if (at.bonus_points != null) fromContact.bonus_points = at.bonus_points;
+    if (at.shop_registered != null) fromContact.registered = at.shop_registered === "1";
+    const fv = Array.isArray(snap?.fields_values) ? (snap!.fields_values as Obj[]).map((x) => ({ ...x })) : [];
+    for (const row of fieldMap) {
+      if (!row.handle || !row.key || !(row.key in at)) continue;
+      const ex = fv.find((x) => [x.handle, x.name, x.field_id].some((k) => k != null && String(k).trim().toLowerCase() === row.handle!.trim().toLowerCase()));
+      if (ex) ex.value = at[row.key] ?? null;
+      else fv.push({ handle: row.handle, value: at[row.key] ?? null });
+    }
+    prevClient = { ...(snap || {}), ...fromContact, ...(fv.length ? { fields_values: fv } : {}) };
   }
 
   if (!identity) {
@@ -245,8 +259,8 @@ export async function POST(req: Request) {
   // Триггеры с источником «Вебхук клиентов» (lib/triggerEngine.ts): тело клиента — контекст, условия
   // сравнивают его с клиентом из прошлого вебхука. Получатель «контакт из вебхука» — этот контакт.
   {
-    const ctx = { ...client, identity_id: identityId };
-    await runSourceTriggers(admin, projectId, "clients", [{ entityId: insalesId || identityId, ctx, prev: prevClient, isNew: created, identityId }]).catch(() => {});
+    const ctx = { ...client, identity_id: identityId, _webhook_id: webhookId };
+    await runSourceTriggers(admin, projectId, "clients", [{ entityId: insalesId || identityId, ctx, prev: prevClient, isNew: created, identityId, contact: contactBefore }]).catch(() => {});
     await saveSnapshot(admin, projectId, "client", insalesId || `identity:${identityId}`, client).catch(() => {});
   }
 

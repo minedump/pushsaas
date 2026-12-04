@@ -98,6 +98,7 @@ export default async function SubscriberProfilePage({ params }: { params: Promis
     campaigns: { title: string; internal_title: string | null } | null;
     raw_context: Record<string, unknown> | null;
     rendered_content: Record<string, unknown> | null;
+    webhooks?: { id: string; endpoint: string; created_at: string; request_body: unknown }[];
   }[] = [];
   if (deviceIds.length) {
     const { data } = await supabase
@@ -123,6 +124,29 @@ export default async function SubscriberProfilePage({ params }: { params: Promis
     recipientRows.push(...((data ?? []) as unknown as typeof recipientRows));
   }
   recipientRows.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+  // Сырые вебхуки, из-за которых ушли триггерные сообщения: их id лежат в контексте отправки
+  // (automation._webhook_id / _webhook_ids), сами тела — в журнале API.
+  const webhookIdsOf = (r: (typeof recipientRows)[number]): string[] => {
+    const a = (r.raw_context?.automation || {}) as { _webhook_id?: unknown; _webhook_ids?: unknown };
+    const ids = Array.isArray(a._webhook_ids) ? a._webhook_ids.map(String) : a._webhook_id ? [String(a._webhook_id)] : [];
+    return ids.filter((x) => /^[0-9a-f-]{36}$/i.test(x));
+  };
+  const allWebhookIds = [...new Set(recipientRows.slice(0, HISTORY_LIMIT).flatMap(webhookIdsOf))].slice(0, 300);
+  if (allWebhookIds.length) {
+    const { data: hooks } = await createAdminClient()
+      .from("api_call_log")
+      .select("webhook_id, endpoint, created_at, request_body")
+      .eq("project_id", id)
+      .in("webhook_id", allWebhookIds);
+    const byId = new Map(
+      (hooks ?? []).map((h) => [h.webhook_id as string, { id: h.webhook_id as string, endpoint: h.endpoint as string, created_at: h.created_at as string, request_body: h.request_body as unknown }])
+    );
+    for (const r of recipientRows) {
+      const found = webhookIdsOf(r).map((x) => byId.get(x)).filter((h): h is NonNullable<typeof h> => !!h);
+      if (found.length) r.webhooks = found;
+    }
+  }
 
   // Заказы контакта — по identity_id (миграция 0077): у покупателя может не
   // быть ни одного push-устройства (заказ пришёл вебхуком, а не через
