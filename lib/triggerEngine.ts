@@ -36,6 +36,9 @@ export type TriggerRecord = {
   // тело из прошлого раза; null — раньше не приходило или не сохранено
   prev: Obj | null;
   isNew: boolean;
+  // вебхук этой записи уже приходил (для «seen_before»); по умолчанию — запись не новая. У клиента
+  // запись может быть не новой (контакт завёл заказ), а вебхук клиента — первым.
+  seenBefore?: boolean;
   // контакт, к которому вебхук уже привязан (заказ, клиент)
   identityId?: string | null;
   // контакт до этого вебхука (для условий с base "contact.…"); нет — загрузится текущий
@@ -80,7 +83,7 @@ const toNum = (v: unknown): number | null => {
 const splitValues = (value: string | undefined) => String(value ?? "").split(",").map(norm).filter(Boolean);
 const same = (a: unknown, b: unknown) => JSON.stringify(toList(a).map(norm)) === JSON.stringify(toList(b).map(norm));
 
-function check(c: TriggerCondition, now: unknown, prev: unknown, isNew: boolean): boolean {
+function check(c: TriggerCondition, now: unknown, prev: unknown, isNew: boolean, seenBefore: boolean): boolean {
   const list = toList(now).map(norm);
   const prevList = toList(prev).map(norm);
   const values = splitValues(c.value);
@@ -111,13 +114,16 @@ function check(c: TriggerCondition, now: unknown, prev: unknown, isNew: boolean)
     case "added": return list.some((x) => !prevList.includes(x));
     case "is_new": return isNew;
     case "not_new": return !isNew;
+    case "was_filled": return prevList.length > 0;
+    case "was_empty": return prevList.length === 0;
+    case "seen_before": return seenBefore;
     default: return false;
   }
 }
 
 const show = (v: unknown) => toList(v).join(",");
 
-export function evaluateConditions(conditions: TriggerCondition[], ctx: unknown, prev: unknown, isNew: boolean, contact?: Obj | null): EvalResult {
+export function evaluateConditions(conditions: TriggerCondition[], ctx: unknown, prev: unknown, isNew: boolean, contact?: Obj | null, seenBefore = !isNew): EvalResult {
   const matched: string[] = [];
   const changes: EvalResult["changes"] = [];
   for (const c of conditions) {
@@ -130,10 +136,10 @@ export function evaluateConditions(conditions: TriggerCondition[], ctx: unknown,
       : c.path && prev
         ? resolvePath(prev, c.path)
         : undefined;
-    if (!check(c, now, before, isNew)) return { ok: false, matched, changes };
+    if (!check(c, now, before, isNew, seenBefore)) return { ok: false, matched, changes };
     if (c.path) {
       matched.push(`${c.path}=${show(now)}`);
-      if (def?.change) changes.push({ path: c.path, from: before ?? null, to: now ?? null, ...(c.base ? { base: c.base } : {}) });
+      if (def?.change && !changes.some((x) => x.path === c.path && (x.base || "") === (c.base || ""))) changes.push({ path: c.path, from: before ?? null, to: now ?? null, ...(c.base ? { base: c.base } : {}) });
     }
   }
   return { ok: true, matched, changes };
@@ -289,10 +295,10 @@ export async function runSourceTriggers(admin: Admin, projectId: string, source:
       if (rec.contact === undefined && rec.identityId && usesContactBase([...t.conditions, ...t.cancelConditions])) {
         rec.contact = await loadContactForConditions(admin, rec.identityId);
       }
-      if (t.cancelConditions.length && evaluateConditions(t.cancelConditions, rec.ctx, rec.prev, rec.isNew, rec.contact).ok) {
+      if (t.cancelConditions.length && evaluateConditions(t.cancelConditions, rec.ctx, rec.prev, rec.isNew, rec.contact, rec.seenBefore ?? !rec.isNew).ok) {
         await cancelTriggerJobs(admin, a.id, entity);
       }
-      const r = evaluateConditions(t.conditions, rec.ctx, rec.prev, rec.isNew, rec.contact);
+      const r = evaluateConditions(t.conditions, rec.ctx, rec.prev, rec.isNew, rec.contact, rec.seenBefore ?? !rec.isNew);
       if (!r.ok) continue;
       const dedupe = [rec.entityId, ...r.matched].join("|");
       const productIds = t.productPath ? extractIds(rec.ctx, t.productPath) : source === "products" ? [rec.entityId] : [];

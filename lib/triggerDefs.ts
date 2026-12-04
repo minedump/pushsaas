@@ -27,7 +27,9 @@ export type ConditionOp =
   | "eq" | "neq" | "in" | "not_in" | "contains" | "gt" | "gte" | "lt" | "lte" | "exists" | "empty"
   // изменение: текущее тело против сохранённого
   | "changed" | "increased" | "decreased" | "became" | "stopped_being" | "crossed_below" | "crossed_above"
-  | "appeared" | "disappeared" | "added" | "is_new" | "not_new";
+  | "appeared" | "disappeared" | "added" | "is_new" | "not_new"
+  // защита от первого сравнения: значение в системе было заполнено / вебхук этой записи уже приходил
+  | "was_filled" | "was_empty" | "seen_before";
 
 // base — с чем сравнивать для условий-изменений: пусто — то же поле записи в системе,
 // "contact.<поле>" — поле контакта (contact.bonus_points, contact.email, contact.first_name…)
@@ -116,6 +118,9 @@ export const CONDITION_OPS: { value: ConditionOp; label: string; needsValue: boo
   { value: "added", label: "в списке появилось новое значение", needsValue: false, change: true },
   { value: "is_new", label: "запись новая (раньше не приходила)", needsValue: false, change: true, noPath: true },
   { value: "not_new", label: "запись уже приходила раньше", needsValue: false, change: true, noPath: true },
+  { value: "was_filled", label: "в системе было заполнено (не пусто)", needsValue: false, change: true },
+  { value: "was_empty", label: "в системе было пусто", needsValue: false, change: true },
+  { value: "seen_before", label: "вебхук этой записи уже приходил раньше", needsValue: false, change: true, noPath: true },
 ];
 
 export const opDef = (op: string) => CONDITION_OPS.find((o) => o.value === op);

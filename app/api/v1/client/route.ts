@@ -260,7 +260,7 @@ export async function POST(req: Request) {
   // сравнивают его с клиентом из прошлого вебхука. Получатель «контакт из вебхука» — этот контакт.
   {
     const ctx = { ...client, identity_id: identityId, _webhook_id: webhookId };
-    await runSourceTriggers(admin, projectId, "clients", [{ entityId: insalesId || identityId, ctx, prev: prevClient, isNew: created, identityId, contact: contactBefore }]).catch(() => {});
+    await runSourceTriggers(admin, projectId, "clients", [{ entityId: insalesId || identityId, ctx, prev: prevClient, isNew: created, seenBefore: !!snap, identityId, contact: contactBefore }]).catch(() => {});
     await saveSnapshot(admin, projectId, "client", insalesId || `identity:${identityId}`, client).catch(() => {});
   }
 
