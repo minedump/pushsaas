@@ -3,7 +3,7 @@ import { extractWebhookKey } from "@/lib/apikey";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { logApiCall } from "@/lib/apiLog";
 import { logWebhookReject } from "@/lib/webhookReject";
-import { fireProductChanges, loadProductStates, type ProductState } from "@/lib/shopTriggers";
+import { fireProductChanges, loadProductStates, type ProductState } from "@/lib/triggerEngine";
 
 // POST /api/v1/products — вебхук магазина об изменении товаров (InSales: products/create,
 // products/update). Тот же токен, что у вебхуков клиентов и заказов (Настройки).
@@ -14,8 +14,9 @@ import { fireProductChanges, loadProductStates, type ProductState } from "@/lib/
 //
 // Вебхук обновляет кеш каталога (product_feed_items, тот же, что пополняют фид и заказы): цену,
 // старую цену, остаток и наличие варианта. Затем сравнивает с тем, что было в каталоге до записи,
-// и ставит в очередь триггерные автоматизации «Товар: цена снизилась / закончился / остаток ниже
-// порога / снова в наличии» (lib/shopTriggers.ts). Варианта ещё нет в каталогу — заводим
+// и запускает триггерные автоматизации с источником «Товары» (lib/triggerEngine.ts): условия по цене,
+// остатку, наличию и любому полю тела товара (raw). Тело товара по варианту сохраняется в каталоге
+// (product_feed_items.raw). Варианта ещё нет в каталоге — заводим
 // неполную запись (source = 'order', как у товаров из заказов): её перезапишет фид.
 export const maxDuration = 60;
 
@@ -38,6 +39,8 @@ type VariantIn = {
   stock: number | null;
   available: boolean | null;
   has: { price: boolean; old_price: boolean; stock: boolean; available: boolean };
+  // тело товара без списка вариантов + сам вариант
+  raw: Obj;
 };
 
 function parse(body: unknown): VariantIn[] {
@@ -51,7 +54,7 @@ function parse(body: unknown): VariantIn[] {
           ? [body as Obj]
           : [];
   const out: VariantIn[] = [];
-  const push = (v: Obj, groupId: string | null, productTitle: string) => {
+  const push = (v: Obj, groupId: string | null, productTitle: string, product: Obj) => {
     const id = str(v.id);
     if (!id) return;
     const variantTitle = str(v.title);
@@ -68,15 +71,18 @@ function parse(body: unknown): VariantIn[] {
       stock: stock == null ? null : Math.max(0, Math.round(stock)),
       available: typeof availableRaw === "boolean" ? availableRaw : null,
       has: { price: "price" in v, old_price: "old_price" in v, stock: stockRaw !== undefined, available: typeof availableRaw === "boolean" },
+      raw: product === v ? v : { ...product, variant: v },
     });
   };
   for (const p of list) {
     if (!p || typeof p !== "object") continue;
     if (Array.isArray(p.variants)) {
       const groupId = str(p.id) || null;
-      for (const v of p.variants as Obj[]) if (v && typeof v === "object") push(v, groupId, str(p.title));
+      const { variants: _variants, ...product } = p;
+      void _variants;
+      for (const v of p.variants as Obj[]) if (v && typeof v === "object") push(v, groupId, str(p.title), product);
     } else if (p.product_id != null) {
-      push(p, str(p.product_id) || null, str(p.title));
+      push(p, str(p.product_id) || null, str(p.title), p);
     }
   }
   return out;
@@ -122,7 +128,17 @@ export async function POST(req: Request) {
     const stock = v.has.stock ? v.stock : prev?.stock ?? null;
     const available = v.has.available ? v.available : v.has.stock ? v.stock == null || v.stock > 0 : prev?.available ?? null;
     const price = v.has.price ? v.price : prev?.price ?? null;
-    after.push({ external_id: v.external_id, group_id: v.group_id ?? prev?.group_id ?? null, price, stock, available });
+    after.push({
+      ...(prev || {}),
+      external_id: v.external_id,
+      group_id: v.group_id ?? prev?.group_id ?? null,
+      name: prev?.name ?? v.name,
+      sku: prev?.sku ?? v.sku,
+      price,
+      old_price: v.has.old_price ? v.old_price : prev?.old_price ?? null,
+      stock,
+      available,
+    });
     if (!prev) {
       toInsert.push({
         project_id: projectId,
@@ -135,11 +151,12 @@ export async function POST(req: Request) {
         stock: v.stock,
         available,
         source: "order",
+        raw: v.raw,
         updated_at: now,
       });
       continue;
     }
-    const patch: Obj = { updated_at: now };
+    const patch: Obj = { updated_at: now, raw: v.raw };
     if (v.has.price) patch.price = v.price;
     if (v.has.old_price) patch.old_price = v.old_price;
     if (v.has.stock) patch.stock = v.stock;
@@ -154,6 +171,7 @@ export async function POST(req: Request) {
   }
 
   // события по изменениям; сбой постановки в очередь не должен ронять приём товаров
-  const fired = await fireProductChanges(admin, projectId, before, after).catch(() => ({ queued: 0 }));
+  const raw = new Map([...byId.values()].map((v) => [v.external_id, v.raw]));
+  const fired = await fireProductChanges(admin, projectId, before, after, raw).catch(() => ({ queued: 0 }));
   return respond(200, { ok: true, variants: byId.size, created, updated, queued: fired.queued });
 }

@@ -21,6 +21,8 @@ export type OrderRow = {
   campaign_id: string | null;
   items: unknown;
   item_history: unknown;
+  // изменения любых полей заказа между вебхуками: [{at, changes:[{path, from, to}]}]
+  raw_history?: unknown;
   // доп. поля заказа из вебхука магазина (по соответствию в Настройках)
   attributes?: Record<string, unknown> | null;
   campaigns: { title: string; internal_title?: string | null } | null;
@@ -72,6 +74,7 @@ export function OrderDetailsModal({ order: o, tz, catalogNames = {}, onClose }: 
   const items = (Array.isArray(o.items) ? o.items : []) as OrderItem[];
   const history = (Array.isArray(o.item_history) ? o.item_history : []) as { at: string; changes: OrderChange[] }[];
   const statuses = (Array.isArray(o.status_history) ? o.status_history : []) as { at: string; from: string | null; to: string | null }[];
+  const fieldHistory = (Array.isArray(o.raw_history) ? o.raw_history : []) as { at: string; changes: { path: string; from: string | null; to: string | null }[] }[];
   const itemsTotal = items.reduce((t, it) => t + Number(it.sum || 0), 0);
   const qtyTotal = items.reduce((t, it) => t + Number(it.quantity || 0), 0);
 
@@ -186,6 +189,30 @@ export function OrderDetailsModal({ order: o, tz, catalogNames = {}, onClose }: 
           )}
           <p className="text-[11.5px] text-ink-faint mt-1.5 mb-0">Цена и сумма уже со скидкой, без доставки.</p>
         </div>
+
+        {fieldHistory.length > 0 && (
+          <div>
+            <div className="text-[12px] font-medium text-ink-muted mb-1.5">Изменения полей заказа</div>
+            <ul className="m-0 pl-5 grid gap-1.5 text-[12.5px]">
+              {fieldHistory
+                .slice()
+                .reverse()
+                .map((h, i) => (
+                  <li key={i}>
+                    <span className="text-ink-faint">{formatDateTime(h.at, tz)}</span>
+                    <ul className="m-0 pl-4 grid gap-0.5">
+                      {h.changes.slice(0, 30).map((c, j) => (
+                        <li key={j} className="break-words">
+                          <span className="font-mono text-[11.5px]">{c.path}</span>: {c.from || "—"} → {c.to || "—"}
+                        </li>
+                      ))}
+                      {h.changes.length > 30 && <li className="text-ink-faint">и ещё {h.changes.length - 30}</li>}
+                    </ul>
+                  </li>
+                ))}
+            </ul>
+          </div>
+        )}
 
         {statuses.length > 0 && (
           <div>

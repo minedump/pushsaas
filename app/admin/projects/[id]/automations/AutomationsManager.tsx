@@ -19,8 +19,18 @@ import { hasUnsubscribeTag } from "@/lib/unsubscribeTag";
 import { computeNextFireAt, type RecurringSchedule } from "@/lib/recurring";
 import { useProjectTz } from "../ProjectTimeProvider";
 import { formatDateTime, todayInTz } from "@/lib/datetime";
-import { SHOP_TRIGGERS, CLIENT_FIELD_OPTIONS, DEFAULT_LOW_STOCK_THRESHOLD, shopTriggerDef, type ShopTrigger } from "@/lib/shopTriggerDefs";
-import { Checkbox } from "@/app/ui";
+import {
+  TRIGGER_SOURCES,
+  CONDITION_OPS,
+  SOURCE_FIELDS,
+  opDef,
+  hasChangeOps,
+  normalizeTriggerConfig,
+  type TriggerConfig,
+  type TriggerCondition,
+  type TriggerSource,
+  type TriggerRecipient,
+} from "@/lib/triggerDefs";
 
 type Channel = "push" | "sms" | "email";
 const channelLabel: Record<Channel, string> = { push: "Push", sms: "SMS", email: "Email" };
@@ -33,12 +43,6 @@ const PREVIEW_SAMPLE = { name: "Иван Иванов", phone: "79991234567", em
 // события тоже валидно (см. EventTrackingDocs.tsx), поэтому SearchSelect
 // с allowCustom, а не обычный select.
 const EVENT_NAME_PRESETS = ["cart_updated", "favorite_updated", "product_viewed", "category_viewed", "checkout_started"].map((v) => ({ value: v, label: v }));
-const STATUS_CHECK_OP_OPTIONS = [
-  { value: "contains", label: "Содержит" },
-  { value: "eq", label: "Равно" },
-  { value: "gt", label: "Больше" },
-  { value: "lt", label: "Меньше" },
-];
 // "минут/часов/дней" — амаунт+юнит для задержек/пауз, тот же список у всех
 // пяти форм автоматизаций (welcome/event×2, защита от наложения).
 const AMOUNT_UNIT_OPTIONS = [
@@ -73,32 +77,7 @@ type Automation = {
   channel_templates?: Partial<Record<Channel, string>> | null;
   is_transactional?: boolean | null;
   next_fire_at?: string | null;
-  config: {
-    key?: string;
-    trigger_event?: string;
-    cancel_events?: string[];
-    transactional?: boolean;
-    create_contact?: boolean;
-    phone_path?: string;
-    status_field?: string;
-    status_value?: string;
-    status_checks?: { field: string; op?: "contains" | "eq" | "gt" | "lt"; value: string }[];
-    order_id_path?: string;
-    segment_path?: string;
-    email_path?: string;
-    external_id_path?: string;
-    list_fanout?: boolean;
-    list_type?: string;
-    product_id_path?: string;
-    track_field_path?: string;
-    track_mode?: "changed" | "increased" | "decreased";
-    schedule?: RecurringSchedule;
-    system_trigger?: ShopTrigger;
-    stock_threshold?: number;
-    status_values?: string[];
-    field?: string;
-    cancel_on?: ShopTrigger[];
-  } | null;
+  config: (TriggerConfig & { trigger_event?: string; cancel_events?: string[]; schedule?: RecurringSchedule }) | null;
 };
 type Template = {
   id: string;
@@ -727,33 +706,23 @@ export default function AutomationsManager({
 
   // ---------- webhook triggers (транзакционные/по списку товара/рассылочные) ----------
   const CUSTOM_DEFAULTS = {
-    source: "shop" as "shop" | "webhook",
-    shopTrigger: "product.price_decreased" as ShopTrigger,
-    stockThreshold: DEFAULT_LOW_STOCK_THRESHOLD,
-    statusValues: "",
-    field: "",
-    cancelOn: [] as ShopTrigger[],
-    delayAmount: 0,
-    delayUnit: 60,
+    source: "custom" as TriggerSource,
     key: "",
     name: "",
     comment: "",
-    mode: "phone" as "phone" | "segment" | "fanout",
+    entityPath: "",
+    conditions: [] as TriggerCondition[],
+    recipient: "contact" as TriggerRecipient,
     phonePath: "client.phone",
-    createContact: false,
     emailPath: "",
     externalIdPath: "",
-    statusChecks: [{ field: "fulfillment_status", op: "contains", value: "shipped" }] as {
-      field: string;
-      op: "contains" | "eq" | "gt" | "lt";
-      value: string;
-    }[],
-    orderIdPath: "number",
-    segmentPath: "",
-    productIdPath: "product_id",
+    createContact: false,
     listType: "any",
-    trackFieldPath: "",
-    trackMode: "changed" as "changed" | "increased" | "decreased",
+    productPath: "",
+    segmentPath: "",
+    cancelConditions: [] as TriggerCondition[],
+    delayAmount: 0,
+    delayUnit: 60,
     channel: "push" as Channel,
     provider: "",
     templateId: "",
@@ -785,44 +754,30 @@ export default function AutomationsManager({
   const neuPreviewTemplate = neu.cascade ? templates.find((t) => t.id === neu.channelTemplates[neuPreviewChannel]) : neuTemplate;
   const neuPushApplicable = neu.cascade ? !!neu.channelTemplates.push : neu.channel === "push";
   function buildCustomRow(v: typeof CUSTOM_DEFAULTS): Record<string, unknown> {
-    let config: Record<string, unknown> = { key: v.key.trim(), transactional: v.mode === "phone" };
-    const statusChecks = v.statusChecks
-      .filter((c) => c.field.trim() && c.value.trim())
-      .map((c) => ({ field: c.field.trim(), op: c.op || "contains", value: c.value.trim() }));
-    if (v.source === "shop") {
-      // Событие магазина (lib/shopTriggers.ts): получателя и условия задаёт само событие, свой
-      // вебхук не нужен. Ключ остаётся для ссылок и журнала — пустой заполняем сами.
-      const entity = shopTriggerDef(v.shopTrigger)?.entity;
-      config = {
-        key: v.key.trim() || `shop_${Date.now().toString(36)}`,
-        system_trigger: v.shopTrigger,
-        list_type: entity === "product" ? v.listType || "any" : undefined,
-        stock_threshold: v.shopTrigger === "product.low_stock" ? Math.max(0, Math.round(Number(v.stockThreshold) || 0)) : undefined,
-        status_values:
-          v.shopTrigger === "order.status_changed"
-            ? v.statusValues.split(",").map((s) => s.trim()).filter(Boolean)
-            : undefined,
-        field: v.shopTrigger === "client.field_changed" ? v.field.trim() || undefined : undefined,
-        cancel_on: v.cancelOn.length ? v.cancelOn : undefined,
-      };
-    } else if (v.mode === "phone") {
-      config.phone_path = v.phonePath.trim() || undefined;
-      config.create_contact = v.createContact ? true : undefined;
-      config.email_path = v.emailPath.trim() || undefined;
-      config.external_id_path = v.externalIdPath.trim() || undefined;
-      config.status_checks = statusChecks;
-      config.order_id_path = v.orderIdPath.trim() || undefined;
-    } else if (v.mode === "segment") {
-      config.status_checks = statusChecks;
-      config.segment_path = v.segmentPath.trim() || undefined;
-    } else {
-      config.list_fanout = true;
-      config.product_id_path = v.productIdPath.trim() || "product_id";
-      config.list_type = v.listType;
-      config.status_checks = statusChecks;
-      config.track_field_path = v.trackFieldPath.trim() || undefined;
-      config.track_mode = v.trackFieldPath.trim() ? v.trackMode : undefined;
-    }
+    // Конструктор (lib/triggerDefs.ts): источник, условия, получатели, товары, задержка и отмена.
+    const cleanConds = (list: TriggerCondition[]) =>
+      list
+        .filter((c) => opDef(c.op)?.noPath || c.path.trim())
+        .map((c) => ({ path: opDef(c.op)?.noPath ? "" : c.path.trim(), op: c.op, ...(opDef(c.op)?.needsValue ? { value: String(c.value ?? "").trim() } : {}) }));
+    const custom = v.source === "custom";
+    const recipient: TriggerRecipient = v.source === "products" && v.recipient === "contact" ? "product_lists" : v.recipient;
+    const config: TriggerConfig = {
+      key: v.key.trim() || `${v.source}_${Date.now().toString(36)}`,
+      source: v.source,
+      conditions: cleanConds(v.conditions),
+      entity_path: custom ? v.entityPath.trim() || undefined : undefined,
+      recipient,
+      // прежнее поле: для старых версий кода «одному контакту»
+      transactional: recipient === "contact",
+      phone_path: custom && recipient === "contact" ? v.phonePath.trim() || undefined : undefined,
+      email_path: custom && recipient === "contact" ? v.emailPath.trim() || undefined : undefined,
+      external_id_path: custom && recipient === "contact" ? v.externalIdPath.trim() || undefined : undefined,
+      create_contact: custom && recipient === "contact" && v.createContact ? true : undefined,
+      list_type: recipient === "product_lists" ? v.listType || "any" : undefined,
+      product_path: v.productPath.trim() || undefined,
+      segment_path: recipient === "all" ? v.segmentPath.trim() || undefined : undefined,
+      cancel_conditions: recipient !== "all" && v.source !== "products" ? cleanConds(v.cancelConditions) : undefined,
+    };
     return {
       name: v.name.trim() || null,
       comment: v.comment.trim() || null,
@@ -840,14 +795,14 @@ export default function AutomationsManager({
       send_window_subscriber_tz: v.sendWindowSubscriberTz,
       spacing_enabled: v.spacingEnabled,
       spacing_minutes: v.spacingEnabled ? Math.max(1, v.spacingAmount * v.spacingUnit) : null,
-      delay_minutes: v.source === "shop" ? Math.max(0, v.delayAmount * v.delayUnit) : 0,
+      delay_minutes: v.recipient === "all" ? 0 : Math.max(0, v.delayAmount * v.delayUnit),
       config,
     };
   }
   async function createCustom(e: React.FormEvent) {
     e.preventDefault();
     if (!neu.name.trim()) return toast("Укажите название", "bad");
-    if (neu.source === "webhook" && !neu.key.trim()) return toast("Укажите ключ", "bad");
+    if (neu.source === "custom" && !neu.key.trim()) return toast("Укажите ключ", "bad");
     if (neu.cascade ? !Object.keys(neu.channelTemplates).length : !neu.templateId) return toast("Выберите шаблон", "bad");
     if (neuUnsubscribeMissing) return toast("В шаблоне нет ссылки отписки {{ unsubscribe_url }} — добавьте её в разделе «Шаблоны»", "bad");
     if (neuPushApplicable && neu.platforms.length === 0) return toast("Выберите хотя бы одну платформу", "bad");
@@ -886,38 +841,25 @@ export default function AutomationsManager({
     const spacingTotal = a.spacing_minutes || 60;
     const [spacingAmount, spacingUnit] = minutesToAmountUnit(spacingTotal);
     const [delayAmount, delayUnit] = minutesToAmountUnit(a.delay_minutes || 0);
+    const n = normalizeTriggerConfig(a.config);
     setCust({
-      source: a.config?.system_trigger ? "shop" : "webhook",
-      shopTrigger: a.config?.system_trigger || "product.price_decreased",
-      stockThreshold: a.config?.stock_threshold ?? DEFAULT_LOW_STOCK_THRESHOLD,
-      statusValues: (a.config?.status_values || []).join(", "),
-      field: a.config?.field || "",
-      cancelOn: a.config?.cancel_on || [],
-      delayAmount: a.delay_minutes ? delayAmount : 0,
-      delayUnit: a.delay_minutes ? delayUnit : 60,
+      source: n.source,
       key: a.config?.key || "",
       name: a.name || "",
       comment: a.comment || "",
-      mode: a.config?.list_fanout ? "fanout" : a.config?.transactional ? "phone" : "segment",
-      phonePath: a.config?.phone_path || "",
-      createContact: !!a.config?.create_contact,
-      emailPath: a.config?.email_path || "",
-      externalIdPath: a.config?.external_id_path || "",
-      statusChecks: a.config?.status_checks?.length
-        ? a.config.status_checks.map((c) => ({
-            field: c.field,
-            op: (["contains", "eq", "gt", "lt"] as const).includes(c.op as never) ? (c.op as "contains" | "eq" | "gt" | "lt") : "contains",
-            value: c.value,
-          }))
-        : a.config?.status_field
-          ? [{ field: a.config.status_field, op: "contains" as const, value: a.config.status_value || "" }]
-          : [],
-      orderIdPath: a.config?.order_id_path || "",
-      segmentPath: a.config?.segment_path || "",
-      productIdPath: a.config?.product_id_path || "product_id",
-      listType: a.config?.list_type || "any",
-      trackFieldPath: a.config?.track_field_path || "",
-      trackMode: a.config?.track_mode || "changed",
+      entityPath: n.entityPath,
+      conditions: n.conditions,
+      recipient: n.recipient,
+      phonePath: n.phonePath,
+      emailPath: n.emailPath,
+      externalIdPath: n.externalIdPath,
+      createContact: n.createContact,
+      listType: n.listType,
+      productPath: n.productPath,
+      segmentPath: n.segmentPath,
+      cancelConditions: n.cancelConditions,
+      delayAmount: a.delay_minutes ? delayAmount : 0,
+      delayUnit: a.delay_minutes ? delayUnit : 60,
       channel: (a.channel || "push") as Channel,
       provider: a.provider || "",
       templateId: a.template_id || "",
@@ -938,7 +880,7 @@ export default function AutomationsManager({
   }
   async function saveEditCustom(id: string) {
     if (!cust.name.trim()) return toast("Укажите название", "bad");
-    if (cust.source === "webhook" && !cust.key.trim()) return toast("Укажите ключ", "bad");
+    if (cust.source === "custom" && !cust.key.trim()) return toast("Укажите ключ", "bad");
     if (cust.cascade ? !Object.keys(cust.channelTemplates).length : !cust.templateId) return toast("Выберите шаблон", "bad");
     if (custUnsubscribeMissing) return toast("В шаблоне нет ссылки отписки {{ unsubscribe_url }} — добавьте её в разделе «Шаблоны»", "bad");
     if (custPushApplicable && cust.platforms.length === 0) return toast("Выберите хотя бы одну платформу", "bad");
@@ -963,65 +905,66 @@ export default function AutomationsManager({
     const vTemplates = templates.filter((t) => t.channel === v.channel);
     const vProviderOpts = configuredProvidersFor(v.channel);
     const vPushApplicable = v.cascade ? !!v.channelTemplates.push : v.channel === "push";
-    const statusChecksBlock = (
-      <>
-        <Label>Условия (все — по И; для «содержит» — несколько значений через запятую по ИЛИ)</Label>
-        <div className="flex flex-col gap-2">
-          {v.statusChecks.map((check, i) => (
-            <div key={i} className="flex gap-2">
-              <Input
-                value={check.field}
-                onChange={(e) => {
-                  const next = v.statusChecks.slice();
-                  next[i] = { ...next[i], field: e.target.value };
-                  setV({ ...v, statusChecks: next });
-                }}
-                placeholder="fulfillment_status"
-                className="flex-1"
-              />
+    const fieldOptions = SOURCE_FIELDS[v.source];
+    const conditionsEditor = (list: TriggerCondition[], onChange: (next: TriggerCondition[]) => void, addLabel: string) => (
+      <div className="flex flex-col gap-2">
+        {list.map((c, i) => {
+          const def = opDef(c.op);
+          const patch = (p: Partial<TriggerCondition>) => {
+            const next = list.slice();
+            next[i] = { ...next[i], ...p };
+            onChange(next);
+          };
+          return (
+            <div key={i} className="flex gap-2 items-start">
+              {def?.noPath ? (
+                <div className="flex-1 text-[13px] text-ink-muted pt-2.5">вся запись</div>
+              ) : fieldOptions.length ? (
+                <SearchSelect
+                  allowCustom
+                  value={c.path}
+                  onChange={(val) => patch({ path: val })}
+                  options={fieldOptions}
+                  placeholder="путь к полю"
+                  emptyText="Впишите путь: a.b, arr[0], arr[key=знач], arr[*].поле"
+                  className="flex-1 min-w-0"
+                />
+              ) : (
+                <Input value={c.path} onChange={(e) => patch({ path: e.target.value })} placeholder="status, client.bonus, items[*].id" className="flex-1 min-w-0" />
+              )}
               <CustomSelect
-                value={check.op}
-                onChange={(val) => {
-                  const next = v.statusChecks.slice();
-                  next[i] = { ...next[i], op: val as typeof check.op };
-                  setV({ ...v, statusChecks: next });
-                }}
-                options={STATUS_CHECK_OP_OPTIONS}
-                className="w-32 shrink-0"
+                value={c.op}
+                onChange={(val) => patch({ op: val as TriggerCondition["op"] })}
+                options={CONDITION_OPS.map((o) => ({ value: o.value, label: o.change ? `↻ ${o.label}` : o.label }))}
+                className="w-72 shrink-0"
               />
-              <Input
-                value={check.value}
-                onChange={(e) => {
-                  const next = v.statusChecks.slice();
-                  next[i] = { ...next[i], value: e.target.value };
-                  setV({ ...v, statusChecks: next });
-                }}
-                placeholder={check.op === "contains" ? "собран, отправлен" : check.op === "eq" ? "shipped" : "999"}
-                className="flex-1"
-              />
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() => setV({ ...v, statusChecks: v.statusChecks.filter((_, j) => j !== i) })}
-              >
+              {def?.needsValue ? (
+                <Input value={c.value ?? ""} onChange={(e) => patch({ value: e.target.value })} placeholder={c.op === "in" || c.op === "became" || c.op === "not_in" || c.op === "stopped_being" ? "Отправлен, Доставлен" : "значение"} className="flex-1 min-w-0" />
+              ) : (
+                <div className="flex-1" />
+              )}
+              <Button type="button" variant="secondary" size="sm" onClick={() => onChange(list.filter((_, j) => j !== i))}>
                 <IconX size={15} stroke={2} />
               </Button>
             </div>
-          ))}
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            className="w-fit"
-            onClick={() => setV({ ...v, statusChecks: [...v.statusChecks, { field: "", op: "contains", value: "" }] })}
-          >
-            <IconPlus size={15} stroke={2} />
-            Добавить условие
-          </Button>
-        </div>
-      </>
+          );
+        })}
+        <Button type="button" variant="secondary" size="sm" className="w-fit" onClick={() => onChange([...list, { path: "", op: "eq", value: "" }])}>
+          <IconPlus size={15} stroke={2} />
+          {addLabel}
+        </Button>
+      </div>
     );
+    const sourceDef = TRIGGER_SOURCES.find((x) => x.value === v.source);
+    const changeWithoutEntity = v.source === "custom" && !v.entityPath.trim() && hasChangeOps([...v.conditions, ...v.cancelConditions]);
+    const recipientOptions: { value: TriggerRecipient; label: string }[] = [
+      ...(v.source !== "products"
+        ? [{ value: "contact" as const, label: v.source === "orders" ? "Покупатель заказа" : v.source === "clients" ? "Этот клиент" : "Контакт из тела (телефон / email / внешний ID)" }]
+        : []),
+      { value: "product_lists", label: "Все, у кого товар в списке (корзина, избранное…)" },
+      { value: "all", label: "Всем или сегменту (рассылка сразу)" },
+    ];
+    const recipient = v.source === "products" && v.recipient === "contact" ? "product_lists" : v.recipient;
     return (
       <>
         <Label>Название <span className="text-bad">*</span></Label>
@@ -1030,103 +973,108 @@ export default function AutomationsManager({
         <Label>Комментарий</Label>
         <Textarea value={v.comment} onChange={(e) => setV({ ...v, comment: e.target.value })} placeholder="Заметка для себя — не показывается получателю" rows={2} />
         <div className="h-3" />
-        <Label>Запуск</Label>
-        <SegmentedControl
+        <Label>Триггер — какой вебхук запускает</Label>
+        <CustomSelect
           value={v.source}
-          onChange={(val) => setV({ ...v, source: val })}
-          options={[
-            { value: "shop", label: "Событие магазина" },
-            { value: "webhook", label: "Свой вебхук" },
-          ]}
+          onChange={(val) => {
+            const src = val as TriggerSource;
+            setV({ ...v, source: src, recipient: src === "products" && v.recipient === "contact" ? "product_lists" : v.recipient });
+          }}
+          options={TRIGGER_SOURCES.map((x) => ({ value: x.value, label: x.label }))}
+          className="w-full"
         />
+        <p className="text-[12.5px] text-ink-faint mt-1.5 mb-0">{sourceDef?.hint}</p>
         <div className="h-3" />
-        {v.source === "shop" ? (
-          <>
-            <Label>Событие</Label>
-            <CustomSelect
-              value={v.shopTrigger}
-              onChange={(val) => setV({ ...v, shopTrigger: val as ShopTrigger })}
-              options={SHOP_TRIGGERS.map((t) => ({ value: t.value, label: t.label }))}
-              className="w-full"
-            />
-            <p className="text-[12.5px] text-ink-faint mt-1.5 mb-0">
-              {shopTriggerDef(v.shopTrigger)?.hint} Данные приходят из уже подключённых вебхуков клиентов, заказов и товаров и из товарного фида — отдельный вебхук не нужен.
-            </p>
-            <div className="h-3" />
-            {shopTriggerDef(v.shopTrigger)?.entity === "product" && (
-              <div className="grid gap-3" style={{ gridTemplateColumns: v.shopTrigger === "product.low_stock" ? "1fr 1fr" : "1fr" }}>
-                <div>
-                  <Label>Кому: у кого товар в списке</Label>
-                  <SearchSelect
-                    allowCustom
-                    value={v.listType}
-                    onChange={(val) => setV({ ...v, listType: val })}
-                    options={[
-                      { value: "any", label: "любой список" },
-                      { value: "cart", label: "корзина" },
-                      { value: "favorite", label: "избранное" },
-                      { value: "viewed", label: "просмотренные" },
-                    ]}
-                    placeholder="любой список"
-                    emptyText="Впишите своё имя списка, например restock"
-                    className="w-full"
-                  />
-                </div>
-                {v.shopTrigger === "product.low_stock" && (
-                  <div>
-                    <Label>Порог остатка, шт.</Label>
-                    <Input type="number" min={0} value={v.stockThreshold} onChange={(e) => setV({ ...v, stockThreshold: Number(e.target.value) })} />
-                  </div>
-                )}
-              </div>
-            )}
-            {v.shopTrigger === "order.status_changed" && (
-              <>
-                <Label>Только для статусов (через запятую, пусто — любой)</Label>
-                <Input value={v.statusValues} onChange={(e) => setV({ ...v, statusValues: e.target.value })} placeholder="Отправлен, Доставлен" />
-              </>
-            )}
-            {v.shopTrigger === "client.field_changed" && (
-              <>
-                <Label>Поле контакта (пусто — любое)</Label>
-                <SearchSelect
-                  allowCustom
-                  value={v.field}
-                  onChange={(val) => setV({ ...v, field: val })}
-                  options={CLIENT_FIELD_OPTIONS}
-                  placeholder="любое поле"
-                  emptyText="Впишите поле: email, phone или attr:ключ"
-                  className="w-full"
-                />
-              </>
-            )}
-            <div className="h-3" />
-            <Label>Задержка перед отправкой</Label>
-            <div className="flex gap-2">
-              <Input type="number" min={0} value={v.delayAmount} onChange={(e) => setV({ ...v, delayAmount: Math.max(0, Number(e.target.value) || 0) })} className="w-28" />
-              <CustomSelect value={String(v.delayUnit)} onChange={(val) => setV({ ...v, delayUnit: Number(val) })} options={AMOUNT_UNIT_OPTIONS} className="w-32" />
-            </div>
-            <div className="h-3" />
-            <Label>Не отправлять, если за время задержки произошло</Label>
-            <div className="flex flex-col gap-1.5">
-              {SHOP_TRIGGERS.filter((t) => t.entity === shopTriggerDef(v.shopTrigger)?.entity && t.value !== v.shopTrigger).map((t) => (
-                <Checkbox
-                  key={t.value}
-                  checked={v.cancelOn.includes(t.value)}
-                  onChange={(on) => setV({ ...v, cancelOn: on ? [...v.cancelOn, t.value] : v.cancelOn.filter((x) => x !== t.value) })}
-                  label={t.label}
-                />
-              ))}
-            </div>
-            <div className="h-3" />
-          </>
-        ) : (
+        {v.source === "custom" && (
           <>
             <Label>Ключ (латиницей, для ссылки вебхука) <span className="text-bad">*</span></Label>
             <Input value={v.key} required onChange={(e) => setV({ ...v, key: e.target.value })} placeholder="order_shipped" />
             <div className="h-2" />
             <TriggerWebhookDocs projectId={projectId} appUrl={appUrl} automationKey={v.key} />
             <div className="h-3" />
+            <Label>Путь к ID записи (для сравнения с прошлым вызовом и дедупа)</Label>
+            <Input value={v.entityPath} onChange={(e) => setV({ ...v, entityPath: e.target.value })} placeholder="number, product_id, client.id" />
+            <div className="h-3" />
+          </>
+        )}
+
+        <Label>Условия отправки (все по И; ↻ — сравнение с тем, что пришло по этой записи в прошлый раз)</Label>
+        {conditionsEditor(v.conditions, (next) => setV({ ...v, conditions: next }), "Добавить условие")}
+        {!v.conditions.length && <p className="text-[12.5px] text-ink-faint mt-1.5 mb-0">Без условий — каждый вебхук (повтор той же записи не отправляется второй раз).</p>}
+        {changeWithoutEntity && <p className="text-[12.5px] text-bad mt-1.5 mb-0">Для условий ↻ укажите путь к ID записи — без него не с чем сравнивать.</p>}
+        <div className="h-3" />
+
+        <Label>Кому</Label>
+        <CustomSelect value={recipient} onChange={(val) => setV({ ...v, recipient: val as TriggerRecipient })} options={recipientOptions} className="w-full" />
+        <div className="h-3" />
+        {recipient === "contact" && v.source === "custom" && (
+          <div className="flex flex-col gap-3 mb-3">
+            <div>
+              <Label>Путь к телефону получателя</Label>
+              <Input value={v.phonePath} onChange={(e) => setV({ ...v, phonePath: e.target.value })} placeholder="client.phone" />
+            </div>
+            <div>
+              <Label>Путь к email получателя (если телефона нет)</Label>
+              <Input value={v.emailPath} onChange={(e) => setV({ ...v, emailPath: e.target.value })} placeholder="client.email" />
+            </div>
+            <div>
+              <Label>Путь к внешнему ID получателя (если ни телефона, ни email нет)</Label>
+              <Input value={v.externalIdPath} onChange={(e) => setV({ ...v, externalIdPath: e.target.value })} placeholder="client.id" />
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <div className="text-sm">Создавать контакт, если его ещё нет</div>
+              <Toggle checked={v.createContact} onChange={(val) => setV({ ...v, createContact: val })} label={v.createContact ? "Вкл" : "Выкл"} />
+            </div>
+          </div>
+        )}
+        {recipient === "product_lists" && (
+          <div className="mb-3">
+            <Label>Список</Label>
+            <SearchSelect
+              allowCustom
+              value={v.listType}
+              onChange={(val) => setV({ ...v, listType: val })}
+              options={[
+                { value: "any", label: "любой список" },
+                { value: "cart", label: "корзина" },
+                { value: "favorite", label: "избранное" },
+                { value: "viewed", label: "просмотренные" },
+              ]}
+              placeholder="любой список"
+              emptyText="Впишите своё имя списка, например restock"
+              className="w-full"
+            />
+          </div>
+        )}
+        {recipient === "all" && (
+          <div className="mb-3">
+            <Label>Путь к сегменту (тегу) в теле</Label>
+            <Input value={v.segmentPath} onChange={(e) => setV({ ...v, segmentPath: e.target.value })} placeholder="пусто — всем" />
+          </div>
+        )}
+        <Label>Товары для письма{recipient === "product_lists" ? " и для поиска по спискам" : ""}: путь к id или массиву id</Label>
+        <Input
+          value={v.productPath}
+          onChange={(e) => setV({ ...v, productPath: e.target.value })}
+          placeholder={v.source === "products" ? "пусто — сам изменившийся товар" : v.source === "orders" ? "order_lines[*].product_id" : "product_id или items[*].product_id"}
+        />
+        <p className="text-[12.5px] text-ink-faint mt-1.5 mb-0">В шаблоне товары из каталога: {"{{ product }}"} и {"{{ products }}"} — название, картинка, цена, ссылка.</p>
+        <div className="h-3" />
+        {recipient !== "all" && (
+          <>
+            <Label>Задержка перед отправкой</Label>
+            <div className="flex gap-2">
+              <Input type="number" min={0} value={v.delayAmount} onChange={(e) => setV({ ...v, delayAmount: Math.max(0, Number(e.target.value) || 0) })} className="w-28" />
+              <CustomSelect value={String(v.delayUnit)} onChange={(val) => setV({ ...v, delayUnit: Number(val) })} options={AMOUNT_UNIT_OPTIONS} className="w-32" />
+            </div>
+            <div className="h-3" />
+            {v.source !== "products" && (
+              <>
+                <Label>Не отправлять, если за время задержки по этой записи пришёл вебхук, где</Label>
+                {conditionsEditor(v.cancelConditions, (next) => setV({ ...v, cancelConditions: next }), "Добавить условие отмены")}
+                <div className="h-3" />
+              </>
+            )}
           </>
         )}
         <Toggle checked={v.cascade} onChange={(checked) => setV({ ...v, cascade: checked })} label="Каскадная отправка" />
@@ -1187,111 +1135,6 @@ export default function AutomationsManager({
           </>
         )}
 
-        {v.source === "webhook" && (
-        <>
-        <Label>Получатель</Label>
-        <CustomSelect
-          value={v.mode}
-          onChange={(val) => setV({ ...v, mode: val as typeof v.mode })}
-          options={[
-            { value: "phone", label: "Одному контакту (по телефону/email/ID из тела)" },
-            { value: "fanout", label: "По списку товара (избранное/корзина/свой список)" },
-            { value: "segment", label: "Сегменту или всем" },
-          ]}
-          className="w-full"
-        />
-        <div className="h-3" />
-
-        {v.mode === "phone" && (
-          <>
-            {statusChecksBlock}
-            <div className="h-3" />
-            <div className="flex flex-col gap-3">
-              <div>
-                <Label>Путь к телефону получателя</Label>
-                <Input value={v.phonePath} onChange={(e) => setV({ ...v, phonePath: e.target.value })} placeholder="client.phone" />
-              </div>
-              <div>
-                <Label>Путь к email получателя (если телефона нет)</Label>
-                <Input value={v.emailPath} onChange={(e) => setV({ ...v, emailPath: e.target.value })} placeholder="client.email" />
-              </div>
-              <div>
-                <Label>Путь к внешнему ID получателя (если ни телефона, ни email нет)</Label>
-                <Input value={v.externalIdPath} onChange={(e) => setV({ ...v, externalIdPath: e.target.value })} placeholder="client.id" />
-              </div>
-              <div>
-                <Label>Путь к номеру заказа (дедуп)</Label>
-                <Input value={v.orderIdPath} onChange={(e) => setV({ ...v, orderIdPath: e.target.value })} placeholder="number" />
-              </div>
-              <div>
-                <div className="flex items-center justify-between gap-3">
-                  <div className="text-sm">Создавать контакт, если его ещё нет</div>
-                  <Toggle checked={v.createContact} onChange={(val) => setV({ ...v, createContact: val })} label={v.createContact ? "Вкл" : "Выкл"} />
-                </div>
-              </div>
-            </div>
-          </>
-        )}
-        {v.mode === "fanout" && (
-          <>
-            {statusChecksBlock}
-            <div className="h-3" />
-            <div className="grid gap-3" style={{ gridTemplateColumns: "1fr 1fr" }}>
-              <div>
-                <Label>Путь к id товара в теле</Label>
-                <Input value={v.productIdPath} onChange={(e) => setV({ ...v, productIdPath: e.target.value })} placeholder="product_id" />
-              </div>
-              <div>
-                <Label>Список</Label>
-                <SearchSelect
-                  allowCustom
-                  value={v.listType}
-                  onChange={(val) => setV({ ...v, listType: val })}
-                  options={[
-                    { value: "any", label: "any" },
-                    { value: "favorite", label: "favorite" },
-                    { value: "cart", label: "cart" },
-                  ]}
-                  placeholder="any"
-                  emptyText="Впишите своё имя списка"
-                  className="w-full"
-                />
-              </div>
-            </div>
-            <div className="h-3" />
-            <div className="grid gap-3" style={{ gridTemplateColumns: "1fr 1fr" }}>
-              <div>
-                <Label>Поле для отслеживания изменения</Label>
-                <Input value={v.trackFieldPath} onChange={(e) => setV({ ...v, trackFieldPath: e.target.value })} placeholder="stock, price" />
-              </div>
-              {!!v.trackFieldPath.trim() && (
-                <div>
-                  <Label>Отправлять, когда значение</Label>
-                  <CustomSelect
-                    value={v.trackMode}
-                    onChange={(val) => setV({ ...v, trackMode: val as typeof v.trackMode })}
-                    options={[
-                      { value: "changed", label: "изменилось (в любую сторону)" },
-                      { value: "increased", label: "выросло (например появился остаток)" },
-                      { value: "decreased", label: "снизилось (например упала цена)" },
-                    ]}
-                    className="w-full"
-                  />
-                </div>
-              )}
-            </div>
-          </>
-        )}
-        {v.mode === "segment" && (
-          <>
-            {statusChecksBlock}
-            <div className="h-3" />
-            <Label>Путь к сегменту</Label>
-            <Input value={v.segmentPath} onChange={(e) => setV({ ...v, segmentPath: e.target.value })} placeholder="tag — пусто = всем" />
-          </>
-        )}
-        </>
-        )}
         <div className="h-3" />
         {vPushApplicable && (
           <>
@@ -2351,10 +2194,11 @@ export default function AutomationsManager({
       <p className="text-ink-muted text-[13px]">Отправляется автоматически по событию магазина (товар, заказ, клиент) или по вызову API с ключом автоматизации.</p>
 
       {custom.map((a) => {
-        const shopDef = shopTriggerDef(a.config?.system_trigger);
-        const modeLabel = shopDef
-          ? `${shopDef.label}${a.delay_minutes ? ` · через ${fmtDelay(a.delay_minutes)}` : ""}`
-          : a.config?.list_fanout ? "по списку товара" : a.config?.transactional ? "одному контакту" : "сегмент/все";
+        const n = normalizeTriggerConfig(a.config);
+        const srcLabel = n.source === "custom" ? "свой вебхук" : n.source === "orders" ? "заказы" : n.source === "clients" ? "клиенты" : "товары";
+        const toLabel = n.recipient === "product_lists" ? "по списку товара" : n.recipient === "all" ? "всем/сегменту" : "контакту";
+        const modeLabel = `${srcLabel} → ${toLabel}${n.conditions.length ? ` · условий: ${n.conditions.length}` : ""}${a.delay_minutes ? ` · через ${fmtDelay(a.delay_minutes)}` : ""}`;
+        const shopDef = n.source !== "custom";
 
         if (editingCustomId === a.id) {
           return (

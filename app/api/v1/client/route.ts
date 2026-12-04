@@ -7,7 +7,7 @@ import { normalizePhone } from "@/lib/phone";
 import { logApiCall } from "@/lib/apiLog";
 import { auditAs } from "@/lib/auditContext";
 import { logWebhookReject } from "@/lib/webhookReject";
-import { fireShopEvents, type ShopEvent } from "@/lib/shopTriggers";
+import { runSourceTriggers, loadSnapshot, saveSnapshot } from "@/lib/triggerEngine";
 
 // POST /api/v1/client — вебхук магазина «клиент зарегистрировался / изменил данные»
 // (InSales: clients/create и clients/update). Тот же токен, что у вебхука заказов
@@ -140,9 +140,23 @@ export async function POST(req: Request) {
   let created = false;
   let identityId: string;
   const notes: string[] = [];
-  // изменённые поля контакта — для триггера «Клиент: изменилось поле»
-  const changedFields: { field: string; from: unknown; to: unknown }[] = [];
-  const wasRegistered = String((identity?.attributes as Record<string, unknown> | null)?.shop_registered ?? "") === "1";
+  // Клиент из прошлого вебхука — «прошлое» для условий триггеров. Его ещё нет (клиент пришёл
+  // раньше, чем появились снимки, или контакт заведён заказом) — собираем из контакта.
+  const snapshotId = insalesId || (identity ? `identity:${identity.id}` : "");
+  let prevClient: Obj | null = snapshotId ? await loadSnapshot(admin, projectId, "client", snapshotId).catch(() => null) : null;
+  if (!prevClient && identity) {
+    const at = (identity.attributes || {}) as Obj;
+    prevClient = {
+      ...at,
+      id: identity.insales_client_id,
+      name: identity.first_name,
+      surname: identity.last_name,
+      middlename: identity.middle_name,
+      email: identity.email,
+      phone: identity.phone,
+      ...(at.shop_registered != null ? { registered: at.shop_registered === "1" } : {}),
+    };
+  }
 
   if (!identity) {
     if (!phone && !email) return respond(200, { ok: true, skipped: "no phone or email, contact not created" });
@@ -207,7 +221,6 @@ export async function POST(req: Request) {
       patch.updated_at = new Date().toISOString();
       await admin.from("identities").update(patch).eq("id", identityId);
       logFieldChanges(admin, projectId, identityId, before, after);
-      for (const field of Object.keys(after)) changedFields.push({ field, from: before[field] ?? null, to: after[field] ?? null });
     }
   }
 
@@ -229,25 +242,12 @@ export async function POST(req: Request) {
   if (mapped.ymIds.length) await addYmClientIds(admin, projectId, identityId, mapped.ymIds);
   notes.push(...mapped.notes);
 
-  // Триггеры по клиенту (lib/shopTriggers.ts): новый клиент, первая регистрация в магазине,
-  // изменение полей контакта — относительно того, что было у контакта до этого вебхука.
+  // Триггеры с источником «Вебхук клиентов» (lib/triggerEngine.ts): тело клиента — контекст, условия
+  // сравнивают его с клиентом из прошлого вебхука. Получатель «контакт из вебхука» — этот контакт.
   {
-    const entity = `client:${identityId}`;
-    const payload = { ...client, identity_id: identityId };
-    const events: ShopEvent[] = [];
-    if (created) events.push({ trigger: "client.created", identityId, entity, payload });
-    if (isRegistered && !wasRegistered && !differentAccount) events.push({ trigger: "client.registered", identityId, entity, payload });
-    for (const c of changedFields) {
-      events.push({
-        trigger: "client.field_changed",
-        identityId,
-        entity,
-        field: c.field,
-        value: c.to == null ? "" : String(c.to),
-        payload: { ...payload, field: c.field, from: c.from, to: c.to },
-      });
-    }
-    await fireShopEvents(admin, projectId, events).catch(() => {});
+    const ctx = { ...client, identity_id: identityId };
+    await runSourceTriggers(admin, projectId, "clients", [{ entityId: insalesId || identityId, ctx, prev: prevClient, isNew: created, identityId }]).catch(() => {});
+    await saveSnapshot(admin, projectId, "client", insalesId || `identity:${identityId}`, client).catch(() => {});
   }
 
   return respond(200, { ok: true, created, updated: !created, consent: consentChanged, ...(notes.length ? { notes } : {}) });

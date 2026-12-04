@@ -1,7 +1,7 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { fetchPublicUrl } from "@/lib/ssrfGuard";
 import { catalogFullName } from "@/lib/catalogName";
-import { fireProductChanges, loadProductStates, type ProductState } from "@/lib/shopTriggers";
+import { fireProductChanges, loadProductStates, type ProductState } from "@/lib/triggerEngine";
 
 // Товарный фид в формате YML (Яндекс.Маркет) — тот же формат, что отдаёт
 // штатный экспорт InSales по умолчанию. Разбор — ручной, регулярками: формат
@@ -311,7 +311,7 @@ export async function refreshProductFeed(projectId: string): Promise<{ ok: boole
   }
 
   const refreshStartedAt = new Date().toISOString();
-  // Снимок «до» для триггеров по товарам (lib/shopTriggers.ts): цена, остаток и наличие вариантов из
+  // Снимок «до» для триггеров по товарам (lib/triggerEngine.ts): цена, остаток и наличие вариантов из
   // этого фида, какими они были в каталоге перед записью. Сбой снимка не должен мешать обновлению.
   const beforeStates = await loadProductStates(admin, projectId, items.map((it) => it.external_id)).catch(() => new Map<string, ProductState>());
   for (let i = 0; i < items.length; i += 500) {
@@ -345,7 +345,7 @@ export async function refreshProductFeed(projectId: string): Promise<{ ok: boole
   // Пропавшие из фида — это «закончился»: их состояние до архивации нужно снимку «до».
   const { data: vanishing } = await admin
     .from("product_feed_items")
-    .select("external_id, group_id, price, stock, available")
+    .select("external_id, group_id, name, sku, price, old_price, stock, available, url, image_url")
     .eq("project_id", projectId)
     .eq("source", "feed")
     .is("archived_at", null)
@@ -360,7 +360,18 @@ export async function refreshProductFeed(projectId: string): Promise<{ ok: boole
 
   // Триггеры по товарам: что изменилось в цене и наличии по сравнению с каталогом до обновления.
   try {
-    const after: ProductState[] = items.map((it) => ({ external_id: it.external_id, group_id: it.group_id, price: it.price, stock: it.stock, available: it.available }));
+    const after: ProductState[] = items.map((it) => ({
+      external_id: it.external_id,
+      group_id: it.group_id,
+      name: it.name,
+      sku: it.sku ?? beforeStates.get(it.external_id)?.sku ?? null,
+      price: it.price,
+      old_price: it.old_price,
+      stock: it.stock,
+      available: it.available,
+      url: it.url,
+      image_url: it.image_url,
+    }));
     for (const r of (vanishing || []) as ProductState[]) {
       beforeStates.set(r.external_id, r);
       after.push({ ...r, stock: 0, available: false });

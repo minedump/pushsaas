@@ -129,7 +129,7 @@ export default async function SubscriberProfilePage({ params }: { params: Promis
   // подписку), поэтому запрос больше не завязан на deviceIds.
   const { data: orderRows } = await supabase
     .from("order_attributions")
-    .select("id, order_number, revenue, is_paid, paid_amount, created_at, ordered_at, is_cancelled, fulfillment_status, custom_status, status_history, campaign_id, items, item_history, attributes, campaigns(title, internal_title)")
+    .select("id, order_number, revenue, is_paid, paid_amount, created_at, ordered_at, is_cancelled, fulfillment_status, custom_status, status_history, campaign_id, items, item_history, raw_history, attributes, campaigns(title, internal_title)")
     .eq("project_id", id)
     .eq("identity_id", identityId)
     .order("ordered_at", { ascending: false, nullsFirst: false })
@@ -149,6 +149,7 @@ export default async function SubscriberProfilePage({ params }: { params: Promis
     campaign_id: string | null;
     items: unknown;
     item_history: unknown;
+    raw_history: unknown;
     campaigns: { title: string; internal_title: string | null } | null;
   }[];
 
