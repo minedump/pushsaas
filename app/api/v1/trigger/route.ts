@@ -326,9 +326,11 @@ async function handle(req: Request, webhookId: string, seen: { projectId?: strin
           ? (body.segmentTags as string[])
           : undefined;
 
+  // рассылка всем резолвит товары по ссылкам {id} в контексте (expandRefs), а не по product_ids
+  const broadcastBody = productIds.length ? { ...payload, products: productIds.map((id) => ({ id })), product: { id: productIds[0] } } : payload;
   const result = automation.cascade
-    ? await sendCascadeBroadcast(admin, projectId, automation, automationKey, payload, segmentTags)
-    : await sendBroadcast(projectId, automation, payload, segmentTags);
+    ? await sendCascadeBroadcast(admin, projectId, automation, automationKey, broadcastBody, segmentTags)
+    : await sendBroadcast(projectId, automation, broadcastBody, segmentTags);
 
   await admin.from("automation_log").insert({
     project_id: projectId,

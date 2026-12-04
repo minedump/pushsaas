@@ -364,6 +364,9 @@ export async function runSourceTriggers(admin: Admin, projectId: string, source:
       if (productIds.length) {
         body.product_ids = productIds;
         body.product_id = productIds[0];
+        // рассылка всем резолвит товары по ссылкам {id} в контексте (expandRefs), а не по product_ids
+        body.products = productIds.map((id) => ({ id }));
+        body.product = { id: productIds[0] };
       }
       const segRaw = t.segmentPath ? resolvePath(fresh[0].rec.ctx, t.segmentPath) : undefined;
       const segmentTags = toList(segRaw).length ? toList(segRaw) : undefined;

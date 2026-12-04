@@ -1676,16 +1676,24 @@ async function rescheduleWelcome(
   automationId: string,
   recipient: { subscriberId?: string; identityId?: string },
   channel: "push" | "sms" | "email",
-  fireAt: Date
+  fireAt: Date,
+  // Данные срабатывания (тело вебхука, товары, ключи дедупа) переносятся в новое задание: без них
+  // отложенное окном отправки или защитой от наложения письмо ушло бы без товаров и контекста.
+  payload: Record<string, unknown> | null = null,
+  source: "welcome" | "event" | "webhook" | "recurring" = "welcome"
 ): Promise<void> {
+  // Триггерной автоматизации контакт нужен и для push: крон по нему заново выбирает устройство и
+  // канал каскада. Остальным типам — как раньше: push по устройству, sms/email по контакту.
+  const keepIdentity = channel !== "push" || source === "webhook";
   await admin
     .from("automation_jobs")
     .insert({
       project_id: projectId,
       automation_id: automationId,
       subscriber_id: channel === "push" ? recipient.subscriberId : null,
-      identity_id: channel !== "push" ? recipient.identityId : null,
+      identity_id: keepIdentity ? recipient.identityId ?? null : null,
       fire_at: fireAt.toISOString(),
+      ...(payload ? { payload } : {}),
     })
     .then(
       () => {},
@@ -1766,7 +1774,7 @@ export async function sendWelcomeNow(
         const tz = (sendWindow.useSubscriberTz && sub.timezone) || projectTimezone;
         if (!isWithinSendWindow(sendWindow, tz, new Date())) {
           const fireAt = nextWindowStart(sendWindow, tz, new Date());
-          await rescheduleWelcome(admin, projectId, automationId, recipient, channel, fireAt);
+          await rescheduleWelcome(admin, projectId, automationId, recipient, channel, fireAt, eventPayload, source);
           deferred = true;
         }
       }
@@ -1774,7 +1782,7 @@ export async function sendWelcomeNow(
         const lastSentAt = await findRecentSendAt(admin, projectId, channel, sub.id, spacingMinutes);
         if (lastSentAt) {
           const fireAt = new Date(new Date(lastSentAt).getTime() + spacingMinutes * 60_000);
-          await rescheduleWelcome(admin, projectId, automationId, recipient, channel, fireAt);
+          await rescheduleWelcome(admin, projectId, automationId, recipient, channel, fireAt, eventPayload, source);
           deferred = true;
         }
       }
@@ -1825,7 +1833,7 @@ export async function sendWelcomeNow(
         const tz = (sendWindow.useSubscriberTz && identity?.timezone) || projectTimezone;
         if (!isWithinSendWindow(sendWindow, tz, new Date())) {
           const fireAt = nextWindowStart(sendWindow, tz, new Date());
-          await rescheduleWelcome(admin, projectId, automationId, recipient, channel, fireAt);
+          await rescheduleWelcome(admin, projectId, automationId, recipient, channel, fireAt, eventPayload, source);
           deferred = true;
         }
       }
@@ -1833,7 +1841,7 @@ export async function sendWelcomeNow(
         const lastSentAt = await findRecentSendAt(admin, projectId, channel, contact, spacingMinutes);
         if (lastSentAt) {
           const fireAt = new Date(new Date(lastSentAt).getTime() + spacingMinutes * 60_000);
-          await rescheduleWelcome(admin, projectId, automationId, recipient, channel, fireAt);
+          await rescheduleWelcome(admin, projectId, automationId, recipient, channel, fireAt, eventPayload, source);
           deferred = true;
         }
       }

@@ -46,7 +46,7 @@ export async function GET(req: Request) {
     const { data: due } = await admin
       .from("automation_jobs")
       .select(
-        "id, project_id, automation_id, subscriber_id, identity_id, payload, automations(type, channel, template_id, name, title, body, click_url, config, segment_tags, spacing_enabled, spacing_minutes, send_window_enabled, send_days, send_time_from, send_time_to, send_window_subscriber_tz, cascade, channel_templates, provider, platforms, is_transactional), subscribers(id, endpoint, p256dh, auth, is_active, attributes)"
+        "id, project_id, automation_id, subscriber_id, identity_id, payload, automations(type, channel, template_id, name, title, body, click_url, config, segment_tags, spacing_enabled, spacing_minutes, send_window_enabled, send_days, send_time_from, send_time_to, send_window_subscriber_tz, cascade, channel_templates, provider, platforms, is_transactional, is_enabled), subscribers(id, endpoint, p256dh, auth, is_active, attributes)"
       )
       .eq("status", "pending")
       .lte("fire_at", new Date().toISOString())
@@ -328,6 +328,11 @@ export async function GET(req: Request) {
       // несёт identity_id и payload события (товары, заказ, поле клиента) — канал фиксированный
       // или каскадный, резолвится сейчас, тем же способом, что у каскадных recurring.
       if (a?.type === "custom") {
+        // автоматизацию выключили, пока задание ждало (задержка, окно отправки) — не отправляем
+        if (a.is_enabled === false) {
+          skipped++;
+          continue;
+        }
         const identityId = job.identity_id || undefined;
         const { data: project } = await admin.from("projects").select("welcome_channel_provider, timezone").eq("id", job.project_id).maybeSingle();
         let channel = (a.channel || null) as "push" | "sms" | "email" | null;
@@ -361,7 +366,7 @@ export async function GET(req: Request) {
                 job.automation_id,
                 channel,
                 templateId,
-                channel === "push" ? { subscriberId } : { identityId },
+                channel === "push" ? { subscriberId, identityId } : { identityId },
                 providerHint,
                 a.name ?? null,
                 a.spacing_enabled ? a.spacing_minutes ?? null : null,
