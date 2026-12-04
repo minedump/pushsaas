@@ -324,6 +324,67 @@ export async function GET(req: Request) {
         continue;
       }
 
+      // custom — триггер по событию магазина (lib/shopTriggers.ts: товар/заказ/клиент). Задание
+      // несёт identity_id и payload события (товары, заказ, поле клиента) — канал фиксированный
+      // или каскадный, резолвится сейчас, тем же способом, что у каскадных recurring.
+      if (a?.type === "custom") {
+        const identityId = job.identity_id || undefined;
+        const { data: project } = await admin.from("projects").select("welcome_channel_provider, timezone").eq("id", job.project_id).maybeSingle();
+        let channel = (a.channel || null) as "push" | "sms" | "email" | null;
+        let templateId = (a.template_id as string | null) || null;
+        if (a.cascade) {
+          const resolved = await resolveCascadeChannel(admin, job.project_id, identityId, (a.channel_templates as Record<string, string> | null) || {});
+          channel = resolved?.channel || null;
+          templateId = resolved?.templateId || null;
+        }
+        let subscriberId: string | undefined;
+        if (channel === "push" && identityId) {
+          const { data: link } = await admin
+            .from("identity_devices")
+            .select("subscriber_id, subscribers!inner(is_active)")
+            .eq("identity_id", identityId)
+            .eq("subscribers.is_active", true)
+            .limit(1)
+            .maybeSingle();
+          subscriberId = (link?.subscriber_id as string | undefined) || undefined;
+        }
+        const providerHint =
+          channel && (channel === "sms" || channel === "email")
+            ? a.provider || (project?.welcome_channel_provider as Record<string, string> | null)?.[channel] || null
+            : null;
+        const payload = (job.payload as Record<string, unknown> | null) || {};
+        const status =
+          channel && templateId && (channel === "push" ? subscriberId : identityId)
+            ? await sendWelcomeNow(
+                admin,
+                job.project_id,
+                job.automation_id,
+                channel,
+                templateId,
+                channel === "push" ? { subscriberId } : { identityId },
+                providerHint,
+                a.name ?? null,
+                a.spacing_enabled ? a.spacing_minutes ?? null : null,
+                {
+                  enabled: !!a.send_window_enabled,
+                  days: (a.send_days as number[] | null) || null,
+                  timeFrom: a.send_time_from,
+                  timeTo: a.send_time_to,
+                  useSubscriberTz: !!a.send_window_subscriber_tz,
+                },
+                project?.timezone || "Europe/Moscow",
+                "webhook",
+                payload,
+                (a.platforms as string[] | null) || null,
+                a.is_transactional ? "transactional" : "marketing",
+                { shop_trigger: payload._trigger ?? null, entity: payload._entity ?? null }
+              )
+            : "skipped";
+        if (status === "sent") sent++;
+        else skipped++;
+        continue;
+      }
+
       skipped++;
     }
 

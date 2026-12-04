@@ -10,6 +10,7 @@ import { logWebhookReject } from "@/lib/webhookReject";
 import { parseExternalTime } from "@/lib/datetime";
 import { parseOrderLines, diffOrderLines, type OrderLine } from "@/lib/orderLines";
 import { cacheOrderProducts } from "@/lib/orderCatalog";
+import { fireShopEvents, type ShopEvent } from "@/lib/shopTriggers";
 
 // POST /api/v1/attribute — order intake (last-click attribution, when a
 // cookie matches a live campaign, PLUS the merchant's full order stream —
@@ -215,7 +216,7 @@ export async function POST(req: Request) {
   // вебхуке нет (кука, контакт), не затираем: при повторе без куки заказ не
   // теряет уже найденную рассылку.
   const { data: existing } = orderNumber
-    ? await admin.from("order_attributions").select("id, items, item_history, custom_status, fulfillment_status, status_history, attributes").eq("project_id", projectId).eq("order_number", orderNumber).maybeSingle()
+    ? await admin.from("order_attributions").select("id, items, item_history, custom_status, fulfillment_status, status_history, attributes, is_paid, is_cancelled").eq("project_id", projectId).eq("order_number", orderNumber).maybeSingle()
     : { data: null };
   const row: Record<string, unknown> = {
     project_id: projectId,
@@ -275,6 +276,22 @@ export async function POST(req: Request) {
   if (subscriberId) row.subscriber_id = subscriberId;
   if (identityId) row.identity_id = identityId;
   await admin.from("order_attributions").upsert(row, { onConflict: "project_id,order_number" });
+
+  // Триггеры по заказу (lib/shopTriggers.ts): сравниваем с тем, что было сохранено до этого вебхука —
+  // InSales шлёт orders/update на каждую правку, событие возникает только при реальном изменении.
+  if (orderNumber) {
+    const ex = existing as { is_paid?: boolean | null; is_cancelled?: boolean | null; custom_status?: string | null; fulfillment_status?: string | null } | null;
+    const statusWas = ex ? ex.custom_status || ex.fulfillment_status || null : null;
+    const statusNow = customStatus || fulfillmentStatus || null;
+    const base = { entity: `order:${orderNumber}`, identityId };
+    const payload = { ...body, order_number: orderNumber, status_from: statusWas, status_to: statusNow, revenue, is_paid: isPaid };
+    const events: ShopEvent[] = [];
+    if (!ex) events.push({ ...base, trigger: "order.created", payload });
+    if (isPaid && !ex?.is_paid) events.push({ ...base, trigger: "order.paid", payload });
+    if (isCancelled && !ex?.is_cancelled) events.push({ ...base, trigger: "order.cancelled", payload });
+    if (ex && statusNow && statusWas !== statusNow) events.push({ ...base, trigger: "order.status_changed", value: statusNow, status: statusNow, payload });
+    await fireShopEvents(admin, projectId, events).catch(() => {});
+  }
 
   const responseBody = {
     ok: true,

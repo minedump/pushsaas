@@ -7,6 +7,7 @@ import { normalizePhone } from "@/lib/phone";
 import { logApiCall } from "@/lib/apiLog";
 import { auditAs } from "@/lib/auditContext";
 import { logWebhookReject } from "@/lib/webhookReject";
+import { fireShopEvents, type ShopEvent } from "@/lib/shopTriggers";
 
 // POST /api/v1/client — вебхук магазина «клиент зарегистрировался / изменил данные»
 // (InSales: clients/create и clients/update). Тот же токен, что у вебхука заказов
@@ -139,6 +140,9 @@ export async function POST(req: Request) {
   let created = false;
   let identityId: string;
   const notes: string[] = [];
+  // изменённые поля контакта — для триггера «Клиент: изменилось поле»
+  const changedFields: { field: string; from: unknown; to: unknown }[] = [];
+  const wasRegistered = String((identity?.attributes as Record<string, unknown> | null)?.shop_registered ?? "") === "1";
 
   if (!identity) {
     if (!phone && !email) return respond(200, { ok: true, skipped: "no phone or email, contact not created" });
@@ -203,6 +207,7 @@ export async function POST(req: Request) {
       patch.updated_at = new Date().toISOString();
       await admin.from("identities").update(patch).eq("id", identityId);
       logFieldChanges(admin, projectId, identityId, before, after);
+      for (const field of Object.keys(after)) changedFields.push({ field, from: before[field] ?? null, to: after[field] ?? null });
     }
   }
 
@@ -223,6 +228,27 @@ export async function POST(req: Request) {
   if (mapped.telegramId) await setIdentityTelegramId(admin, projectId, identityId, mapped.telegramId, differentAccount);
   if (mapped.ymIds.length) await addYmClientIds(admin, projectId, identityId, mapped.ymIds);
   notes.push(...mapped.notes);
+
+  // Триггеры по клиенту (lib/shopTriggers.ts): новый клиент, первая регистрация в магазине,
+  // изменение полей контакта — относительно того, что было у контакта до этого вебхука.
+  {
+    const entity = `client:${identityId}`;
+    const payload = { ...client, identity_id: identityId };
+    const events: ShopEvent[] = [];
+    if (created) events.push({ trigger: "client.created", identityId, entity, payload });
+    if (isRegistered && !wasRegistered && !differentAccount) events.push({ trigger: "client.registered", identityId, entity, payload });
+    for (const c of changedFields) {
+      events.push({
+        trigger: "client.field_changed",
+        identityId,
+        entity,
+        field: c.field,
+        value: c.to == null ? "" : String(c.to),
+        payload: { ...payload, field: c.field, from: c.from, to: c.to },
+      });
+    }
+    await fireShopEvents(admin, projectId, events).catch(() => {});
+  }
 
   return respond(200, { ok: true, created, updated: !created, consent: consentChanged, ...(notes.length ? { notes } : {}) });
 }

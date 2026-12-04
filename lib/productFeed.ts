@@ -1,6 +1,7 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { fetchPublicUrl } from "@/lib/ssrfGuard";
 import { catalogFullName } from "@/lib/catalogName";
+import { fireProductChanges, loadProductStates, type ProductState } from "@/lib/shopTriggers";
 
 // Товарный фид в формате YML (Яндекс.Маркет) — тот же формат, что отдаёт
 // штатный экспорт InSales по умолчанию. Разбор — ручной, регулярками: формат
@@ -310,6 +311,9 @@ export async function refreshProductFeed(projectId: string): Promise<{ ok: boole
   }
 
   const refreshStartedAt = new Date().toISOString();
+  // Снимок «до» для триггеров по товарам (lib/shopTriggers.ts): цена, остаток и наличие вариантов из
+  // этого фида, какими они были в каталоге перед записью. Сбой снимка не должен мешать обновлению.
+  const beforeStates = await loadProductStates(admin, projectId, items.map((it) => it.external_id)).catch(() => new Map<string, ProductState>());
   for (let i = 0; i < items.length; i += 500) {
     // Запись из фида целиком перезаписывает прежнюю: название, артикул, цену, категории, картинку и набор
     // свойств (params) по id варианта. Так же перезаписывается запись, заведённая по заказу, и она становится
@@ -338,6 +342,14 @@ export async function refreshProductFeed(projectId: string): Promise<{ ok: boole
   // То, что не тронуло это обновление, пропало из фида. Такой товар не удаляется (он может быть в заказах
   // клиентов): остаток обнуляется, available = false, ставится время пропажи. Записи по заказам (source = 'order')
   // не затрагиваем: их в фиде и не было.
+  // Пропавшие из фида — это «закончился»: их состояние до архивации нужно снимку «до».
+  const { data: vanishing } = await admin
+    .from("product_feed_items")
+    .select("external_id, group_id, price, stock, available")
+    .eq("project_id", projectId)
+    .eq("source", "feed")
+    .is("archived_at", null)
+    .lt("feed_seen_at", refreshStartedAt);
   await admin
     .from("product_feed_items")
     .update({ available: false, stock: 0, archived_at: refreshStartedAt })
@@ -345,6 +357,18 @@ export async function refreshProductFeed(projectId: string): Promise<{ ok: boole
     .eq("source", "feed")
     .is("archived_at", null)
     .lt("feed_seen_at", refreshStartedAt);
+
+  // Триггеры по товарам: что изменилось в цене и наличии по сравнению с каталогом до обновления.
+  try {
+    const after: ProductState[] = items.map((it) => ({ external_id: it.external_id, group_id: it.group_id, price: it.price, stock: it.stock, available: it.available }));
+    for (const r of (vanishing || []) as ProductState[]) {
+      beforeStates.set(r.external_id, r);
+      after.push({ ...r, stock: 0, available: false });
+    }
+    await fireProductChanges(admin, projectId, beforeStates, after);
+  } catch {
+    // очередь триггеров — не повод считать обновление фида неудачным
+  }
 
   await admin
     .from("projects")

@@ -215,6 +215,11 @@ export async function POST(req: Request) {
   if (!automation || (!automation.template_id && !automation.cascade)) {
     return NextResponse.json({ error: "automation not found, disabled, or has no channel/template configured" }, { status: 404 });
   }
+  // Автоматизация по событию магазина (config.system_trigger) запускается только самим событием
+  // (lib/shopTriggers.ts): у неё нет путей получателя, и вызов по ключу ушёл бы рассылкой всем.
+  if ((automation.config as { system_trigger?: string } | null)?.system_trigger) {
+    return NextResponse.json({ error: "automation is triggered by shop events, not by this endpoint" }, { status: 409 });
+  }
   const cfg = (automation.config || {}) as {
     transactional?: boolean;
     // Создавать контакт, если его ещё нет (для вебхуков внешних систем, которые

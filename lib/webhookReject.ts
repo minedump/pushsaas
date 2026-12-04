@@ -5,7 +5,7 @@ import { describeKeySource } from "@/lib/apikey";
 // сбой записи не должен менять ответ магазину. Ключ в таблицу не попадает,
 // только подсказка из начала и длины.
 export async function logWebhookReject(
-  endpoint: "attribute" | "client",
+  endpoint: "attribute" | "client" | "products",
   status: number,
   reason: string,
   req: Request,
